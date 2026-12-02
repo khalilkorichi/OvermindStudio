@@ -1,0 +1,519 @@
+use serde::Serialize;
+use std::path::Path;
+use std::sync::Arc;
+use tauri::{AppHandle, Emitter, State};
+
+use crate::core::chronological_renamer::{
+    execute_chronological_renames, recompute_statuses, scan_and_plan_renames,
+    RenameExecutionResult, RenamerItem, RenamerOptions,
+};
+use crate::core::client_manager::{
+    auto_generate_code, create_brand_assets, create_month_structure, create_project_structure,
+    delete_path_safe, list_client_years_months, sanitize_windows_name, ClientYearMonth,
+};
+use crate::core::media::{open_in_windows_shell, reveal_in_explorer, ThumbnailCache};
+use crate::core::organizer::{
+    analyze_plan_with_gemini, build_heuristic_plan, execute_migration_plan, post_migration_action,
+    scan_organizer_directory, test_gemini_connection, MigrationExecutionResult, MigrationPlan,
+    ScannedClientFolder, AVAILABLE_GEMINI_MODELS,
+};
+use crate::core::review_pipeline::{
+    approve_batch, approve_design_file, scan_all_reviews, ApproveBatchResult, ReviewDesignItem,
+};
+use crate::core::store::{AppStore, ClientRecord, FavoriteRecord, PublicSettings, RecentRecord};
+use crate::core::temp_cleaner::{
+    clean_temp_folder, scan_all_temp_folders, CleanResult, TempFolderItem,
+};
+use crate::core::template_engine::{
+    apply_template, list_templates, preview_template, save_custom_template, TemplateInfo,
+    TemplatePreview,
+};
+
+pub struct AppState {
+    pub store: Arc<AppStore>,
+    pub thumbs: Arc<ThumbnailCache>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DashboardSummary {
+    pub clients_count: usize,
+    pub pending_reviews_count: usize,
+    pub favorites_count: usize,
+    pub temp_total_bytes: u64,
+    pub temp_folders_count: usize,
+    pub pending_reviews: Vec<ReviewDesignItem>,
+    pub recents: Vec<RecentRecord>,
+}
+
+// ─── Dashboard ─────────────────────────────────────────────────────────────
+
+#[tauri::command]
+pub async fn get_dashboard_summary(state: State<'_, AppState>) -> Result<DashboardSummary, String> {
+    let store = state.store.clone();
+    tokio::task::spawn_blocking(move || {
+        let clients = store.list_clients();
+        let favorites = store.list_favorites();
+        let recents = store.list_recents();
+        let reviews = scan_all_reviews(&store);
+        let temps = scan_all_temp_folders(&store);
+        let temp_total_bytes: u64 = temps.iter().map(|t| t.size_bytes).sum();
+
+        DashboardSummary {
+            clients_count: clients.len(),
+            pending_reviews_count: reviews.len(),
+            favorites_count: favorites.len(),
+            temp_total_bytes,
+            temp_folders_count: temps.len(),
+            pending_reviews: reviews.into_iter().take(6).collect(),
+            recents: recents.into_iter().take(8).collect(),
+        }
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))
+}
+
+// ─── Clients ───────────────────────────────────────────────────────────────
+
+#[tauri::command]
+pub fn list_clients(state: State<'_, AppState>) -> Vec<ClientRecord> {
+    state.store.list_clients()
+}
+
+#[tauri::command]
+pub fn create_client(
+    state: State<'_, AppState>,
+    base_dir: String,
+    name: String,
+    code: String,
+    logo_path: String,
+    create_brand: bool,
+) -> Result<ClientRecord, String> {
+    let safe_name = sanitize_windows_name(&name);
+    if safe_name.is_empty() {
+        return Err("يرجى إدخال اسم عميل صالح".to_string());
+    }
+    let root = Path::new(&base_dir).join(&safe_name);
+    std::fs::create_dir_all(&root).map_err(|e| format!("فشل إنشاء مجلد العميل: {e}"))?;
+    let root_str = root.to_string_lossy().to_string();
+
+    if create_brand {
+        create_brand_assets(&root_str)?;
+    }
+    let final_code = if code.trim().is_empty() {
+        auto_generate_code(&safe_name)
+    } else {
+        code
+    };
+    state
+        .store
+        .add_client(safe_name, final_code, root_str, logo_path)
+}
+
+#[tauri::command]
+pub fn register_existing_client_folder(
+    state: State<'_, AppState>,
+    folder_path: String,
+) -> Result<ClientRecord, String> {
+    let p = Path::new(&folder_path);
+    if !p.exists() || !p.is_dir() {
+        return Err("المسار المسحوب ليس مجلداً صالحاً".to_string());
+    }
+    let name = p
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("Client")
+        .to_string();
+    let code = auto_generate_code(&name);
+    state
+        .store
+        .add_client(name, code, folder_path, String::new())
+}
+
+#[tauri::command]
+pub fn delete_client(
+    state: State<'_, AppState>,
+    client_id: String,
+    delete_from_disk: bool,
+    permanent: bool,
+) -> Result<(), String> {
+    if let Some(client) = state.store.remove_client(&client_id)? {
+        if delete_from_disk {
+            delete_path_safe(&client.root_path, permanent)?;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn create_client_month(
+    state: State<'_, AppState>,
+    client_id: String,
+    client_root: String,
+    client_name: String,
+    year: u32,
+    month: u32,
+) -> Result<String, String> {
+    let path = create_month_structure(&client_root, year, month)?;
+    state.store.touch_client(&client_id);
+    let _ = state
+        .store
+        .add_recent("month", &format!("{client_name} - {year}/{month:02}"), &path);
+    Ok(path)
+}
+
+#[tauri::command]
+pub fn create_client_project(
+    state: State<'_, AppState>,
+    client_id: String,
+    client_root: String,
+    client_name: String,
+    year: u32,
+    month: u32,
+    project_name: String,
+) -> Result<String, String> {
+    let path = create_project_structure(&client_root, year, month, &project_name)?;
+    state.store.touch_client(&client_id);
+    let _ = state
+        .store
+        .add_recent("project", &format!("{client_name} / {project_name}"), &path);
+    Ok(path)
+}
+
+#[tauri::command]
+pub fn ensure_client_brand_assets(
+    state: State<'_, AppState>,
+    client_id: String,
+    client_root: String,
+) -> Result<String, String> {
+    let path = create_brand_assets(&client_root)?;
+    state.store.touch_client(&client_id);
+    open_in_windows_shell(&path)?;
+    Ok(path)
+}
+
+#[tauri::command]
+pub fn get_client_years_months(client_root: String) -> Vec<ClientYearMonth> {
+    list_client_years_months(&client_root)
+}
+
+// ─── Favorites & Recents ───────────────────────────────────────────────────
+
+#[tauri::command]
+pub fn list_favorites(state: State<'_, AppState>) -> Vec<FavoriteRecord> {
+    state.store.list_favorites()
+}
+
+#[tauri::command]
+pub fn add_favorite_path(
+    state: State<'_, AppState>,
+    path: String,
+    client_name: Option<String>,
+) -> Result<FavoriteRecord, String> {
+    let p = Path::new(&path);
+    if !p.exists() {
+        return Err("المسار غير موجود".to_string());
+    }
+    let title = p
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&path)
+        .to_string();
+    let item_type = if p.is_dir() { "folder" } else { "file" }.to_string();
+    state
+        .store
+        .add_favorite(title, path, item_type, client_name.unwrap_or_default())
+}
+
+#[tauri::command]
+pub fn delete_favorite(
+    state: State<'_, AppState>,
+    fav_id: String,
+    delete_from_disk: bool,
+    permanent: bool,
+) -> Result<(), String> {
+    if let Some(fav) = state.store.remove_favorite(&fav_id)? {
+        if delete_from_disk {
+            delete_path_safe(&fav.path, permanent)?;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn list_recents(state: State<'_, AppState>) -> Vec<RecentRecord> {
+    state.store.list_recents()
+}
+
+#[tauri::command]
+pub fn clear_recents(state: State<'_, AppState>) -> Result<(), String> {
+    state.store.clear_recents()
+}
+
+// ─── Review Board ──────────────────────────────────────────────────────────
+
+#[tauri::command]
+pub async fn scan_reviews(state: State<'_, AppState>) -> Result<Vec<ReviewDesignItem>, String> {
+    let store = state.store.clone();
+    tokio::task::spawn_blocking(move || scan_all_reviews(&store))
+        .await
+        .map_err(|e| format!("Scan error: {e}"))
+}
+
+#[tauri::command]
+pub async fn approve_review_file(
+    state: State<'_, AppState>,
+    filepath: String,
+) -> Result<String, String> {
+    let store = state.store.clone();
+    tokio::task::spawn_blocking(move || approve_design_file(&store, &filepath))
+        .await
+        .map_err(|e| format!("Approve error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn approve_review_batch(
+    state: State<'_, AppState>,
+    filepaths: Vec<String>,
+) -> Result<ApproveBatchResult, String> {
+    let store = state.store.clone();
+    tokio::task::spawn_blocking(move || approve_batch(&store, &filepaths))
+        .await
+        .map_err(|e| format!("Batch approve error: {e}"))
+}
+
+#[tauri::command]
+pub fn set_review_tag(
+    state: State<'_, AppState>,
+    filepath: String,
+    tag: Option<String>,
+) -> Result<(), String> {
+    state.store.set_design_tag(&filepath, tag)
+}
+
+// ─── Temp Cleaner ──────────────────────────────────────────────────────────
+
+#[tauri::command]
+pub async fn scan_temp_folders(state: State<'_, AppState>) -> Result<Vec<TempFolderItem>, String> {
+    let store = state.store.clone();
+    tokio::task::spawn_blocking(move || scan_all_temp_folders(&store))
+        .await
+        .map_err(|e| format!("Temp scan error: {e}"))
+}
+
+#[tauri::command]
+pub async fn clean_single_temp(
+    folder_path: String,
+    use_recycle_bin: bool,
+) -> Result<CleanResult, String> {
+    tokio::task::spawn_blocking(move || clean_temp_folder(&folder_path, use_recycle_bin))
+        .await
+        .map_err(|e| format!("Temp clean error: {e}"))
+}
+
+#[tauri::command]
+pub async fn clean_all_temps(
+    folder_paths: Vec<String>,
+    use_recycle_bin: bool,
+) -> Result<CleanResult, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut total = CleanResult {
+            deleted_entries: 0,
+            failed_entries: 0,
+            freed_bytes: 0,
+            errors: Vec::new(),
+        };
+        for p in folder_paths {
+            let r = clean_temp_folder(&p, use_recycle_bin);
+            total.deleted_entries += r.deleted_entries;
+            total.failed_entries += r.failed_entries;
+            total.freed_bytes += r.freed_bytes;
+            total.errors.extend(r.errors);
+        }
+        total
+    })
+    .await
+    .map_err(|e| format!("Clean all error: {e}"))
+}
+
+// ─── Templates ─────────────────────────────────────────────────────────────
+
+#[tauri::command]
+pub fn get_templates(state: State<'_, AppState>) -> Vec<TemplateInfo> {
+    list_templates(state.store.templates_dir())
+}
+
+#[tauri::command]
+pub fn get_template_preview(template_path: String) -> Result<TemplatePreview, String> {
+    preview_template(&template_path)
+}
+
+#[tauri::command]
+pub fn generate_from_template(
+    state: State<'_, AppState>,
+    template_path: String,
+    target_dir: String,
+) -> Result<usize, String> {
+    let created = apply_template(&template_path, &target_dir)?;
+    let _ = state.store.add_recent("folder", &format!("قالب: {target_dir}"), &target_dir);
+    Ok(created)
+}
+
+#[tauri::command]
+pub fn create_custom_template(
+    state: State<'_, AppState>,
+    name: String,
+    yaml_content: String,
+) -> Result<TemplateInfo, String> {
+    save_custom_template(state.store.templates_dir(), &name, &yaml_content)
+}
+
+// ─── Chronological Renamer ─────────────────────────────────────────────────
+
+#[tauri::command]
+pub async fn plan_chronological_renames(opts: RenamerOptions) -> Result<Vec<RenamerItem>, String> {
+    tokio::task::spawn_blocking(move || scan_and_plan_renames(&opts))
+        .await
+        .map_err(|e| format!("Renamer scan error: {e}"))?
+}
+
+#[tauri::command]
+pub fn validate_renamer_items(mut items: Vec<RenamerItem>) -> Vec<RenamerItem> {
+    recompute_statuses(&mut items);
+    items
+}
+
+#[tauri::command]
+pub async fn run_chronological_renames(
+    state: State<'_, AppState>,
+    items: Vec<RenamerItem>,
+) -> Result<RenameExecutionResult, String> {
+    let store = state.store.clone();
+    tokio::task::spawn_blocking(move || execute_chronological_renames(&store, items))
+        .await
+        .map_err(|e| format!("Renamer execute error: {e}"))?
+}
+
+// ─── AI Smart Organizer ────────────────────────────────────────────────────
+
+#[tauri::command]
+pub fn get_gemini_models() -> Vec<String> {
+    AVAILABLE_GEMINI_MODELS.iter().map(|s| s.to_string()).collect()
+}
+
+#[tauri::command]
+pub async fn scan_organizer_path(
+    state: State<'_, AppState>,
+    dir_path: String,
+    mode: String,
+) -> Result<Vec<ScannedClientFolder>, String> {
+    if mode.eq_ignore_ascii_case("MASTER") {
+        let _ = state
+            .store
+            .update_settings(Some(dir_path.clone()), None, None, None, None);
+    }
+    tokio::task::spawn_blocking(move || scan_organizer_directory(&dir_path, &mode))
+        .await
+        .map_err(|e| format!("Organizer scan error: {e}"))?
+}
+
+#[tauri::command]
+pub fn build_organizer_plan(client: ScannedClientFolder, global_mode: String) -> MigrationPlan {
+    build_heuristic_plan(&client, &global_mode)
+}
+
+#[tauri::command]
+pub async fn analyze_organizer_with_ai(
+    state: State<'_, AppState>,
+    plan: MigrationPlan,
+) -> Result<MigrationPlan, String> {
+    let (api_key, model) = state.store.get_gemini_credentials();
+    analyze_plan_with_gemini(&api_key, &model, plan).await
+}
+
+#[tauri::command]
+pub async fn execute_organizer_plan(
+    app: AppHandle,
+    plan: MigrationPlan,
+) -> Result<MigrationExecutionResult, String> {
+    tokio::task::spawn_blocking(move || {
+        execute_migration_plan(&plan, |progress| {
+            let _ = app.emit("migration-progress", progress);
+        })
+    })
+    .await
+    .map_err(|e| format!("Migration execution error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn run_post_migration_action(
+    source_root: String,
+    action: String,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || post_migration_action(&source_root, &action))
+        .await
+        .map_err(|e| format!("Post migration error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn test_gemini_api(
+    state: State<'_, AppState>,
+    api_key_override: Option<String>,
+    model_override: Option<String>,
+) -> Result<String, String> {
+    let (saved_key, saved_model) = state.store.get_gemini_credentials();
+    let key = api_key_override
+        .filter(|k| !k.trim().is_empty())
+        .unwrap_or(saved_key);
+    let model = model_override
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or(saved_model);
+    test_gemini_connection(&key, &model).await
+}
+
+// ─── Settings & Media & Shell ──────────────────────────────────────────────
+
+#[tauri::command]
+pub fn get_settings(state: State<'_, AppState>) -> PublicSettings {
+    state.store.get_public_settings()
+}
+
+#[tauri::command]
+pub fn save_settings(
+    state: State<'_, AppState>,
+    master_clients_path: Option<String>,
+    default_template_path: Option<String>,
+    gemini_api_key: Option<String>,
+    gemini_model: Option<String>,
+    theme: Option<String>,
+) -> Result<PublicSettings, String> {
+    state.store.update_settings(
+        master_clients_path,
+        default_template_path,
+        gemini_api_key,
+        gemini_model,
+        theme,
+    )
+}
+
+#[tauri::command]
+pub fn open_path(path: String) -> Result<(), String> {
+    open_in_windows_shell(&path)
+}
+
+#[tauri::command]
+pub fn reveal_path(path: String) -> Result<(), String> {
+    reveal_in_explorer(&path)
+}
+
+#[tauri::command]
+pub async fn get_thumbnail(
+    state: State<'_, AppState>,
+    filepath: String,
+    max_size: Option<u32>,
+) -> Result<String, String> {
+    let thumbs = state.thumbs.clone();
+    let size = max_size.unwrap_or(160);
+    tokio::task::spawn_blocking(move || thumbs.get_or_generate(&filepath, size))
+        .await
+        .map_err(|e| format!("Thumb error: {e}"))?
+}

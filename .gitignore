@@ -1,0 +1,13 @@
+# Build outputs
+node_modules/
+dist/
+src-tauri/target/
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Local runtime data
+*.log

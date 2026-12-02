@@ -1,0 +1,211 @@
+export type ViewKey =
+  | "dashboard"
+  | "clients"
+  | "organizer"
+  | "reviews"
+  | "favorites"
+  | "recents"
+  | "cleaner"
+  | "templates";
+
+export type ThemeMode = "dark" | "light" | "system";
+
+export interface ClientRecord {
+  id: string;
+  name: string;
+  code: string;
+  root_path: string;
+  logo_path: string;
+  created_at: string;
+  last_accessed: string;
+}
+
+export interface FavoriteRecord {
+  id: string;
+  title: string;
+  path: string;
+  type: "folder" | "file";
+  client_name: string;
+  added_at: string;
+}
+
+export interface RecentRecord {
+  type: "client" | "month" | "project" | "folder" | "file" | string;
+  title: string;
+  path: string;
+  timestamp: string;
+}
+
+export interface PublicSettings {
+  master_clients_path: string;
+  default_template_path: string;
+  has_gemini_api_key: boolean;
+  gemini_api_key_masked: string;
+  gemini_model: string;
+  theme: ThemeMode;
+}
+
+export interface ReviewDesignItem {
+  id: string;
+  client_id: string;
+  client_name: string;
+  client_root: string;
+  filename: string;
+  filepath: string;
+  relative_folder: string;
+  extension: string;
+  size_bytes: number;
+  modified_at: string;
+  width: number | null;
+  height: number | null;
+  is_image: boolean;
+  auto_tag: string;
+  auto_tag_color: string;
+  custom_tag: string | null;
+  display_tag: string;
+  display_tag_color: string;
+}
+
+export interface DashboardSummary {
+  clients_count: number;
+  pending_reviews_count: number;
+  favorites_count: number;
+  temp_total_bytes: number;
+  temp_folders_count: number;
+  pending_reviews: ReviewDesignItem[];
+  recents: RecentRecord[];
+}
+
+export interface TempFolderItem {
+  client_id: string;
+  client_name: string;
+  folder_path: string;
+  relative_path: string;
+  file_count: number;
+  size_bytes: number;
+  size_human: string;
+}
+
+export interface CleanResult {
+  deleted_entries: number;
+  failed_entries: number;
+  freed_bytes: number;
+  errors: string[];
+}
+
+export interface TemplateInfo {
+  id: string;
+  name: string;
+  path: string;
+  folder_count: number;
+  is_builtin: boolean;
+}
+
+export interface TemplatePreview {
+  name: string;
+  folders: string[];
+  ascii_tree: string;
+}
+
+export interface RenamerOptions {
+  master_dir: string;
+  strip_prefix: boolean;
+  separator: string;
+  padding: string;
+  sort_order: "oldest" | "newest";
+  start_number: number;
+}
+
+export interface RenamerItem {
+  id: string;
+  original_name: string;
+  original_path: string;
+  earliest_timestamp: number;
+  earliest_date_str: string;
+  proposed_name: string;
+  proposed_path: string;
+  status: "pending" | "same" | "conflict";
+  selected: boolean;
+}
+
+export interface RenameExecutionResult {
+  renamed_count: number;
+  synced_records: number;
+  errors: string[];
+}
+
+export interface ScannedFile {
+  id: string;
+  filename: string;
+  source_path: string;
+  relative_path: string;
+  extension: string;
+  size_bytes: number;
+  size_human: string;
+  is_image: boolean;
+  detected_year: number;
+  detected_month: number;
+}
+
+export interface ScannedClientFolder {
+  name: string;
+  folder_path: string;
+  file_count: number;
+  total_size_bytes: number;
+  total_size_human: string;
+  files: ScannedFile[];
+}
+
+export interface PlannedFileMove {
+  id: string;
+  filename: string;
+  clean_name: string;
+  source_path: string;
+  extension: string;
+  size_bytes: number;
+  size_human: string;
+  is_image: boolean;
+  target_rel_folder: string;
+  action: "COPY" | "MOVE" | "SKIP";
+  semantic_meaning: string;
+  user_modified: boolean;
+}
+
+export interface MigrationPlan {
+  client_name: string;
+  source_root: string;
+  target_root: string;
+  global_mode: "COPY" | "MOVE";
+  ai_summary: string;
+  precreated_folders: string[];
+  items: PlannedFileMove[];
+}
+
+export interface MigrationProgressPayload {
+  current: number;
+  total: number;
+  current_file: string;
+  percent: number;
+}
+
+export interface MigrationExecutionResult {
+  target_root: string;
+  source_root: string;
+  succeeded: number;
+  skipped: number;
+  failed: number;
+  log_path: string;
+  errors: string[];
+}
+
+export interface ApproveBatchResult {
+  approved_count: number;
+  failed_count: number;
+  errors: string[];
+}
+
+export interface ToastMessage {
+  id: string;
+  message: string;
+  level: "info" | "success" | "warning" | "error";
+}
