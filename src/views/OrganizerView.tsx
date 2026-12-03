@@ -12,12 +12,14 @@ import {
   ClipboardPaste,
   MoveRight,
   Eye,
-  ChevronLeft,
   CheckSquare,
   Square,
   Archive,
   Trash2,
   ShieldCheck,
+  Network,
+  ExternalLink,
+  X,
 } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "../api";
@@ -31,6 +33,9 @@ import type {
 import { Modal } from "../components/Modal";
 import { Pagination } from "../components/Pagination";
 import { ThumbImage } from "../components/ThumbImage";
+import { OrganizerMindMap } from "../components/OrganizerMindMap";
+import { FilePreviewModal } from "../components/FilePreviewModal";
+import { getDesignTypeBadge } from "../utils/designTags";
 
 export const OrganizerView: React.FC<{
   onOpenRenamer: () => void;
@@ -40,13 +45,15 @@ export const OrganizerView: React.FC<{
   const [activeClient, setActiveClient] = useState<ScannedClientFolder | null>(null);
   const [plan, setPlan] = useState<MigrationPlan | null>(null);
   const [globalMode, setGlobalMode] = useState<"COPY" | "MOVE">("COPY");
-  const [viewMode, setViewMode] = useState<"explorer" | "tree">("explorer");
+  const [viewMode, setViewMode] = useState<"mindmap" | "explorer" | "tree">("mindmap");
   const [currentFolder, setCurrentFolder] = useState<string>("__ALL__");
   const [query, setQuery] = useState("");
+  const [designTypeFilter, setDesignTypeFilter] = useState("ALL");
   const [page, setPage] = useState(1);
 
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [clipboardIds, setClipboardIds] = useState<string[]>([]);
+  const [previewItem, setPreviewItem] = useState<PlannedFileMove | null>(null);
 
   const [scanning, setScanning] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
@@ -96,6 +103,7 @@ export const OrganizerView: React.FC<{
       setScannedClients(list);
       setSelectedIds(new Set());
       setClipboardIds([]);
+      setDesignTypeFilter("ALL");
       if (list.length > 0) {
         selectClient(list[0], globalMode);
       } else {
@@ -115,6 +123,7 @@ export const OrganizerView: React.FC<{
     setSelectedIds(new Set());
     setClipboardIds([]);
     setCurrentFolder("__ALL__");
+    setDesignTypeFilter("ALL");
     setPage(1);
     const built = await api.buildOrganizerPlan(client, mode);
     setPlan(built);
@@ -126,9 +135,7 @@ export const OrganizerView: React.FC<{
     setPlan({
       ...plan,
       global_mode: mode,
-      items: plan.items.map((it) =>
-        it.action === "SKIP" ? it : { ...it, action: mode }
-      ),
+      items: plan.items.map((it) => (it.action === "SKIP" ? it : { ...it, action: mode })),
     });
   };
 
@@ -183,24 +190,41 @@ export const OrganizerView: React.FC<{
     return Array.from(set).sort();
   }, [plan]);
 
+  const designTypesList = useMemo(() => {
+    if (!plan) return [];
+    const set = new Set<string>();
+    for (const it of plan.items) {
+      set.add(getDesignTypeBadge(it).label);
+    }
+    return Array.from(set).sort();
+  }, [plan]);
+
   const filteredItems = useMemo(() => {
     if (!plan) return [];
     const q = query.trim().toLowerCase();
     return plan.items.filter((it) => {
-      if (viewMode === "explorer" && currentFolder !== "__ALL__" && it.target_rel_folder !== currentFolder) {
+      if (
+        viewMode === "explorer" &&
+        currentFolder !== "__ALL__" &&
+        it.target_rel_folder !== currentFolder
+      ) {
+        return false;
+      }
+      if (designTypeFilter !== "ALL" && getDesignTypeBadge(it).label !== designTypeFilter) {
         return false;
       }
       if (
         q &&
         !it.filename.toLowerCase().includes(q) &&
         !it.clean_name.toLowerCase().includes(q) &&
-        !it.semantic_meaning.toLowerCase().includes(q)
+        !it.semantic_meaning.toLowerCase().includes(q) &&
+        !it.target_rel_folder.toLowerCase().includes(q)
       ) {
         return false;
       }
       return true;
     });
-  }, [plan, query, viewMode, currentFolder]);
+  }, [plan, query, viewMode, currentFolder, designTypeFilter]);
 
   const pageSize = 25;
   const pageItems = filteredItems.slice((page - 1) * pageSize, page * pageSize);
@@ -213,6 +237,29 @@ export const OrganizerView: React.FC<{
         it.id === id ? { ...it, action, user_modified: true } : it
       ),
     });
+    if (previewItem?.id === id) {
+      setPreviewItem({ ...previewItem, action, user_modified: true });
+    }
+  };
+
+  const renameCleanName = (id: string, cleanName: string) => {
+    if (!plan) return;
+    setPlan({
+      ...plan,
+      items: plan.items.map((it) =>
+        it.id === id ? { ...it, clean_name: cleanName, user_modified: true } : it
+      ),
+    });
+    if (previewItem?.id === id) {
+      setPreviewItem({ ...previewItem, clean_name: cleanName, user_modified: true });
+    }
+  };
+
+  const addCustomFolder = (folderPath: string) => {
+    if (!plan || !folderPath.trim()) return;
+    const updatedFolders = Array.from(new Set([...plan.precreated_folders, folderPath])).sort();
+    setPlan({ ...plan, precreated_folders: updatedFolders });
+    onNotify(`تمت إضافة المجلد "${folderPath}" إلى خريطة التنظيم`, "success");
   };
 
   const applyBatchAction = (action: "COPY" | "MOVE" | "SKIP") => {
@@ -306,32 +353,57 @@ export const OrganizerView: React.FC<{
 
   const renderFileRow = (it: PlannedFileMove) => {
     const checked = selectedIds.has(it.id);
+    const badge = getDesignTypeBadge(it);
     return (
       <div
         key={it.id}
-        className={`elevated rounded-xl px-3 py-2.5 flex items-center gap-3 transition-colors ${
+        draggable
+        onDragStart={(e) => {
+          const ids = selectedIds.has(it.id) ? Array.from(selectedIds) : [it.id];
+          e.dataTransfer.setData("application/x-overmind-files", JSON.stringify(ids));
+          e.dataTransfer.effectAllowed = "move";
+        }}
+        className={`elevated rounded-xl px-3 py-2.5 flex items-center gap-3 transition-colors cursor-grab active:cursor-grabbing ${
           checked ? "ring-1 ring-indigo-500 bg-indigo-500/10" : ""
         }`}
       >
         <button onClick={() => toggleSelect(it.id)} className="cursor-pointer text-indigo-400">
-          {checked ? <CheckSquare className="w-4 h-4" /> : <Square className="w-4 h-4 text-[var(--text-muted)]" />}
+          {checked ? (
+            <CheckSquare className="w-4 h-4" />
+          ) : (
+            <Square className="w-4 h-4 text-[var(--text-muted)]" />
+          )}
         </button>
-        <ThumbImage
-          filepath={it.source_path}
-          isImage={it.is_image}
-          extension={it.extension}
-          sizeClass="w-10 h-10"
-          maxSize={80}
-        />
+        <button onClick={() => setPreviewItem(it)} className="cursor-pointer shrink-0">
+          <ThumbImage
+            filepath={it.source_path}
+            isImage={it.is_image}
+            extension={it.extension}
+            sizeClass="w-10 h-10"
+            maxSize={80}
+          />
+        </button>
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2">
-            <span className="text-sm font-semibold truncate">{it.clean_name}</span>
+          <div className="flex items-center gap-2 flex-wrap">
+            <span
+              onClick={() => setPreviewItem(it)}
+              className="text-sm font-semibold truncate cursor-pointer hover:text-[var(--accent-1)]"
+            >
+              {it.clean_name}
+            </span>
+            <span
+              className={`px-2 py-0.5 rounded-md text-[10px] font-bold border ${badge.bg} ${badge.text} ${badge.border}`}
+            >
+              {badge.label}
+            </span>
             <span className="text-[11px] text-[var(--text-muted)] shrink-0">{it.size_human}</span>
           </div>
           <div className="text-xs text-[var(--text-muted)] flex flex-wrap items-center gap-2 mt-0.5">
             <span className="text-indigo-400">{it.semantic_meaning}</span>
             <span>•</span>
-            <span className="truncate" dir="ltr">{it.target_rel_folder}</span>
+            <span className="truncate" dir="ltr">
+              {it.target_rel_folder}
+            </span>
           </div>
         </div>
 
@@ -346,9 +418,9 @@ export const OrganizerView: React.FC<{
             <option value="SKIP">SKIP</option>
           </select>
           <button
-            onClick={() => api.openPath(it.source_path).catch((e) => onNotify(String(e), "error"))}
-            className="btn-secondary !p-1.5"
-            title="معاينة الملف"
+            onClick={() => setPreviewItem(it)}
+            className="btn-secondary !p-1.5 text-indigo-400"
+            title="معاينة الملف داخل البرنامج"
           >
             <Eye className="w-3.5 h-3.5" />
           </button>
@@ -357,8 +429,8 @@ export const OrganizerView: React.FC<{
               setMoveTargetFolder(it.target_rel_folder);
               setMoveModalIds([it.id]);
             }}
-            className="btn-secondary !p-1.5"
-            title="نقل إلى مجلد..."
+            className="btn-secondary !p-1.5 text-emerald-400"
+            title="نقل إلى مجلد آخر..."
           >
             <MoveRight className="w-3.5 h-3.5" />
           </button>
@@ -367,10 +439,17 @@ export const OrganizerView: React.FC<{
               setClipboardIds([it.id]);
               onNotify("تم قص الملف للحافظة الافتراضية — افتح أي مجلد للصقه", "info");
             }}
-            className="btn-secondary !p-1.5"
+            className="btn-secondary !p-1.5 text-amber-400"
             title="قص للحافظة الافتراضية"
           >
             <Scissors className="w-3.5 h-3.5" />
+          </button>
+          <button
+            onClick={() => api.openPath(it.source_path).catch((e) => onNotify(String(e), "error"))}
+            className="btn-secondary !p-1.5"
+            title="فتح بالبرنامج الافتراضي"
+          >
+            <ExternalLink className="w-3.5 h-3.5" />
           </button>
         </div>
       </div>
@@ -383,16 +462,16 @@ export const OrganizerView: React.FC<{
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold flex items-center gap-2">
-            <Sparkles className="w-6 h-6 text-indigo-400" />
+            <Sparkles className="w-6 h-6 text-[var(--accent-1)]" />
             المنظم الذكي للملفات (AI Smart Organizer)
           </h1>
           <p className="text-sm text-[var(--text-muted)] mt-0.5">
-            تنظيم تلقائي ذكي + تحليل دلالي بـ Gemini AI مع معاينة تفاعلية وتنفيذ آمن بسجل كامل
+            معاينة تفاعلية بخريطة ذهنية (Mind Map)، سحب وإفلات مباشر بين المجلدات، وسوم نوع التصميم، وتحليل Gemini AI
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <button onClick={() => setApiModal(true)} className="btn-secondary">
-            <Settings className="w-4 h-4 text-indigo-400" />
+            <Settings className="w-4 h-4 text-[var(--accent-1)]" />
             إعدادات Gemini AI
           </button>
           <button onClick={onOpenRenamer} className="btn-secondary">
@@ -408,11 +487,11 @@ export const OrganizerView: React.FC<{
 
       {scannedClients.length === 0 ? (
         <div className="card p-14 text-center space-y-4">
-          <Sparkles className="w-12 h-12 text-indigo-400 mx-auto opacity-80" />
+          <Network className="w-12 h-12 text-[var(--accent-1)] mx-auto opacity-85" />
           <div className="space-y-1">
-            <h2 className="text-lg font-bold">ابدأ بتنظيم ملفات عملائك بذكاء</h2>
-            <p className="text-sm text-[var(--text-muted)] max-w-md mx-auto">
-              اختر مجلد عميل واحد أو مجلد العملاء الرئيسي؛ سيقوم محرك Rust بفحص الملفات وبناء خطة تنظيم متكاملة يمكنك تعديلها قبل التنفيذ.
+            <h2 className="text-lg font-bold">ابدأ بتنظيم ملفات عملائك عبر الخريطة الذهنية الذكية</h2>
+            <p className="text-sm text-[var(--text-muted)] max-w-lg mx-auto">
+              اختر مجلد عميل واحد أو مجلد العملاء الرئيسي؛ سيقوم محرك Rust ببناء خريطة ذهنية تفاعلية لشجرة المجلدات الجديدة حيث يمكنك معاينة الصور والملفات وسحب أي ملف وإفلاته في أي مجلد قبل التنفيذ.
             </p>
           </div>
           <button onClick={() => setImportModal(true)} className="btn-primary !px-6 !py-2.5">
@@ -423,7 +502,7 @@ export const OrganizerView: React.FC<{
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
           {/* Discovered Clients Sidebar */}
-          <div className="lg:col-span-3 card p-3.5 space-y-2 max-h-[68vh] overflow-y-auto">
+          <div className="lg:col-span-3 card p-3.5 space-y-2 max-h-[75vh] overflow-y-auto">
             <div className="text-xs font-semibold text-[var(--text-muted)] px-1 mb-1">
               العملاء المكتشفون ({scannedClients.length})
             </div>
@@ -435,8 +514,8 @@ export const OrganizerView: React.FC<{
                   onClick={() => selectClient(c, globalMode)}
                   className={`w-full text-right p-3 rounded-xl border transition-all cursor-pointer ${
                     active
-                      ? "border-indigo-500 bg-indigo-500/15"
-                      : "border-[var(--border-subtle)] hover:border-indigo-500/40"
+                      ? "border-[var(--accent-1)] bg-[var(--accent-ring)]"
+                      : "border-[var(--border-subtle)] hover:border-[var(--accent-1)]/50"
                   }`}
                 >
                   <div className="font-bold text-sm truncate">{c.name}</div>
@@ -467,7 +546,7 @@ export const OrganizerView: React.FC<{
                         <button
                           onClick={() => handleModeSwitch("COPY")}
                           className={`px-3 py-1.5 font-semibold cursor-pointer ${
-                            globalMode === "COPY" ? "bg-indigo-600 text-white" : "elevated"
+                            globalMode === "COPY" ? "accent-gradient text-white" : "elevated"
                           }`}
                         >
                           نسخ آمن (COPY)
@@ -505,25 +584,64 @@ export const OrganizerView: React.FC<{
                     </div>
                   )}
 
-                  {/* Search + View Toggle */}
+                  {/* Search + Design Type Filter + 3-Way View Mode Toggle */}
                   <div className="flex flex-wrap items-center gap-2.5">
                     <div className="relative flex-1 min-w-[200px] flex items-center">
-                      <Search className="w-4 h-4 text-[var(--text-muted)] absolute right-3" />
+                      <Search className="w-4 h-4 text-[var(--text-muted)] absolute right-3 pointer-events-none" />
                       <input
                         value={query}
                         onChange={(e) => {
                           setQuery(e.target.value);
                           setPage(1);
                         }}
-                        placeholder="بحث في الملفات أو التصنيف الدلالي..."
-                        className="input-field w-full !pr-9"
+                        placeholder="بحث في الملفات، المجلدات، أو التصنيف..."
+                        className="input-field w-full !pr-9 !pl-8"
                       />
+                      {query && (
+                        <button
+                          onClick={() => setQuery("")}
+                          className="absolute left-2.5 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </div>
-                    <div className="flex rounded-lg overflow-hidden border border-[var(--border-subtle)] text-xs">
+
+                    <select
+                      value={designTypeFilter}
+                      onChange={(e) => {
+                        setDesignTypeFilter(e.target.value);
+                        setPage(1);
+                      }}
+                      className="input-field text-xs font-semibold"
+                    >
+                      <option value="ALL">كل أنواع التصاميم ({plan.items.length})</option>
+                      {designTypesList.map((dt) => (
+                        <option key={dt} value={dt}>
+                          وسم: {dt}
+                        </option>
+                      ))}
+                    </select>
+
+                    {/* 3-Way View Switcher: Mind Map (Default) | Explorer | Tree */}
+                    <div className="flex rounded-xl overflow-hidden border border-[var(--border-subtle)] text-xs p-0.5 elevated">
+                      <button
+                        onClick={() => setViewMode("mindmap")}
+                        className={`px-3 py-1.5 rounded-lg flex items-center gap-1.5 font-semibold cursor-pointer transition-colors ${
+                          viewMode === "mindmap"
+                            ? "accent-gradient text-white shadow-sm"
+                            : "text-[var(--text-secondary)]"
+                        }`}
+                      >
+                        <Network className="w-3.5 h-3.5" />
+                        خريطة ذهنية
+                      </button>
                       <button
                         onClick={() => setViewMode("explorer")}
-                        className={`px-3 py-2 flex items-center gap-1.5 cursor-pointer ${
-                          viewMode === "explorer" ? "bg-indigo-600 text-white" : "elevated"
+                        className={`px-3 py-1.5 rounded-lg flex items-center gap-1.5 font-semibold cursor-pointer transition-colors ${
+                          viewMode === "explorer"
+                            ? "accent-gradient text-white shadow-sm"
+                            : "text-[var(--text-secondary)]"
                         }`}
                       >
                         <FolderOpen className="w-3.5 h-3.5" />
@@ -531,8 +649,10 @@ export const OrganizerView: React.FC<{
                       </button>
                       <button
                         onClick={() => setViewMode("tree")}
-                        className={`px-3 py-2 flex items-center gap-1.5 cursor-pointer ${
-                          viewMode === "tree" ? "bg-indigo-600 text-white" : "elevated"
+                        className={`px-3 py-1.5 rounded-lg flex items-center gap-1.5 font-semibold cursor-pointer transition-colors ${
+                          viewMode === "tree"
+                            ? "accent-gradient text-white shadow-sm"
+                            : "text-[var(--text-secondary)]"
                         }`}
                       >
                         <FolderTree className="w-3.5 h-3.5" />
@@ -549,7 +669,7 @@ export const OrganizerView: React.FC<{
                       {selectedIds.size > 0 && <span>محدد: {selectedIds.size} ملف</span>}
                       {clipboardIds.length > 0 && (
                         <span className="mr-3 text-amber-300">
-                          في الحافظة: {clipboardIds.length} ملف جاهز للصق
+                          في الحافظة: {clipboardIds.length} ملف — اضغط "لصق" على أي مجلد في الخريطة
                         </span>
                       )}
                     </div>
@@ -576,13 +696,33 @@ export const OrganizerView: React.FC<{
                             <Scissors className="w-3.5 h-3.5" />
                             قص المحدد
                           </button>
-                          <button onClick={() => applyBatchAction("COPY")} className="btn-secondary !py-1 !px-2 text-xs">COPY</button>
-                          <button onClick={() => applyBatchAction("MOVE")} className="btn-secondary !py-1 !px-2 text-xs">MOVE</button>
-                          <button onClick={() => applyBatchAction("SKIP")} className="btn-secondary !py-1 !px-2 text-xs">SKIP</button>
-                          <button onClick={() => setSelectedIds(new Set())} className="btn-secondary !py-1 !px-2 text-xs">إلغاء</button>
+                          <button
+                            onClick={() => applyBatchAction("COPY")}
+                            className="btn-secondary !py-1 !px-2 text-xs"
+                          >
+                            COPY
+                          </button>
+                          <button
+                            onClick={() => applyBatchAction("MOVE")}
+                            className="btn-secondary !py-1 !px-2 text-xs"
+                          >
+                            MOVE
+                          </button>
+                          <button
+                            onClick={() => applyBatchAction("SKIP")}
+                            className="btn-secondary !py-1 !px-2 text-xs"
+                          >
+                            SKIP
+                          </button>
+                          <button
+                            onClick={() => setSelectedIds(new Set())}
+                            className="btn-secondary !py-1 !px-2 text-xs"
+                          >
+                            إلغاء
+                          </button>
                         </>
                       )}
-                      {clipboardIds.length > 0 && currentFolder !== "__ALL__" && (
+                      {clipboardIds.length > 0 && viewMode === "explorer" && currentFolder !== "__ALL__" && (
                         <button
                           onClick={() => moveItemsToFolder(clipboardIds, currentFolder)}
                           className="btn-primary !py-1 !px-3 text-xs"
@@ -595,8 +735,32 @@ export const OrganizerView: React.FC<{
                   </div>
                 )}
 
+                {/* DEFAULT VIEW: Interactive Mind Map */}
+                {viewMode === "mindmap" && (
+                  <OrganizerMindMap
+                    plan={plan}
+                    filteredItems={filteredItems}
+                    selectedIds={selectedIds}
+                    clipboardIds={clipboardIds}
+                    onToggleSelect={toggleSelect}
+                    onUpdateAction={updateItemAction}
+                    onMoveItems={moveItemsToFolder}
+                    onOpenMoveModal={(ids, curFolder) => {
+                      setMoveTargetFolder(curFolder);
+                      setMoveModalIds(ids);
+                    }}
+                    onCutItems={(ids) => {
+                      setClipboardIds(ids);
+                      onNotify("تم قص الملف للحافظة — اضغط (لصق) داخل أي مجلد بالخريطة", "info");
+                    }}
+                    onPreviewItem={setPreviewItem}
+                    onAddCustomFolder={addCustomFolder}
+                    onNotify={onNotify}
+                  />
+                )}
+
                 {/* Explorer Mode */}
-                {viewMode === "explorer" ? (
+                {viewMode === "explorer" && (
                   <div className="card p-4 space-y-3">
                     <div className="flex flex-wrap items-center gap-2 pb-2 border-b border-[var(--border-subtle)]">
                       <button
@@ -612,7 +776,7 @@ export const OrganizerView: React.FC<{
                         }}
                         className={`px-2.5 py-1 rounded-lg text-xs cursor-pointer ${
                           currentFolder === "__ALL__"
-                            ? "bg-indigo-600 text-white"
+                            ? "accent-gradient text-white"
                             : "elevated text-[var(--text-muted)]"
                         }`}
                       >
@@ -629,7 +793,9 @@ export const OrganizerView: React.FC<{
                       >
                         <option value="__ALL__">تصفية حسب المجلد الوجهة...</option>
                         {foldersList.map((f) => (
-                          <option key={f} value={f}>{f}</option>
+                          <option key={f} value={f}>
+                            {f}
+                          </option>
                         ))}
                       </select>
                     </div>
@@ -645,13 +811,29 @@ export const OrganizerView: React.FC<{
                       onChange={setPage}
                     />
                   </div>
-                ) : (
-                  /* Tree Mode */
-                  <div className="space-y-3 max-h-[55vh] overflow-y-auto">
+                )}
+
+                {/* Tree Mode (also supports Drop onto Folder cards!) */}
+                {viewMode === "tree" && (
+                  <div className="space-y-3 max-h-[58vh] overflow-y-auto">
                     {groupedByFolder.map(([folder, items]) => (
-                      <div key={folder} className="card p-3.5 space-y-2">
+                      <div
+                        key={folder}
+                        onDragOver={(e) => e.preventDefault()}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          try {
+                            const raw = e.dataTransfer.getData("application/x-overmind-files");
+                            const ids = JSON.parse(raw);
+                            if (Array.isArray(ids) && ids.length > 0) {
+                              moveItemsToFolder(ids, folder);
+                            }
+                          } catch {}
+                        }}
+                        className="card p-3.5 space-y-2 hover:border-[var(--accent-1)]/50 transition-colors"
+                      >
                         <div className="flex items-center justify-between">
-                          <span className="font-bold text-xs text-indigo-400" dir="ltr">
+                          <span className="font-bold text-xs text-[var(--accent-1)]" dir="ltr">
                             📁 {folder} ({items.length})
                           </span>
                           {clipboardIds.length > 0 && (
@@ -675,6 +857,17 @@ export const OrganizerView: React.FC<{
         </div>
       )}
 
+      {/* Rich In-App Image & File Preview Lightbox */}
+      <FilePreviewModal
+        item={previewItem}
+        foldersList={foldersList}
+        onClose={() => setPreviewItem(null)}
+        onUpdateAction={updateItemAction}
+        onMoveFolder={moveItemsToFolder}
+        onRenameClean={renameCleanName}
+        onNotify={onNotify}
+      />
+
       {/* Import Mode Modal */}
       <Modal open={importModal} title="اختر وضع الاستيراد للفحص" onClose={() => setImportModal(false)}>
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -693,7 +886,7 @@ export const OrganizerView: React.FC<{
           >
             <div className="font-bold text-sm text-emerald-400">مجلد عميل واحد (SINGLE)</div>
             <p className="text-xs text-[var(--text-muted)]">
-              يفحص ملفات مجلد عميل محدد فقط لبناء خطة التنظيم الفورية له.
+              يفحص ملفات مجلد عميل محدد فقط لبناء خريطة التنظيم الفورية له.
             </p>
           </button>
         </div>
@@ -713,7 +906,9 @@ export const OrganizerView: React.FC<{
             dir="ltr"
           >
             {foldersList.map((f) => (
-              <option key={f} value={f}>{f}</option>
+              <option key={f} value={f}>
+                {f}
+              </option>
             ))}
           </select>
           <input
@@ -724,7 +919,9 @@ export const OrganizerView: React.FC<{
             placeholder="أو اكتب مساراً نسبياً مخصصاً..."
           />
           <div className="flex justify-end gap-2">
-            <button onClick={() => setMoveModalIds(null)} className="btn-secondary">إلغاء</button>
+            <button onClick={() => setMoveModalIds(null)} className="btn-secondary">
+              إلغاء
+            </button>
             <button
               onClick={() => moveModalIds && moveItemsToFolder(moveModalIds, moveTargetFolder)}
               className="btn-primary"
@@ -763,7 +960,8 @@ export const OrganizerView: React.FC<{
         <div className="space-y-3">
           <button
             onClick={() =>
-              postResult && api.openPath(postResult.target_root).catch((e) => onNotify(String(e), "error"))
+              postResult &&
+              api.openPath(postResult.target_root).catch((e) => onNotify(String(e), "error"))
             }
             className="btn-primary w-full"
           >
@@ -800,7 +998,8 @@ export const OrganizerView: React.FC<{
         <div className="space-y-4">
           <div>
             <label className="block text-xs font-semibold mb-1.5">
-              مفتاح Gemini API {apiKeyMasked && <span className="text-emerald-400">(محفوظ: {apiKeyMasked})</span>}
+              مفتاح Gemini API{" "}
+              {apiKeyMasked && <span className="text-emerald-400">(محفوظ: {apiKeyMasked})</span>}
             </label>
             <input
               type="password"
@@ -820,7 +1019,9 @@ export const OrganizerView: React.FC<{
               dir="ltr"
             >
               {models.map((m) => (
-                <option key={m} value={m}>{m}</option>
+                <option key={m} value={m}>
+                  {m}
+                </option>
               ))}
             </select>
           </div>
@@ -829,8 +1030,12 @@ export const OrganizerView: React.FC<{
               {testingApi ? "جاري الاختبار..." : "اختبار الاتصال"}
             </button>
             <div className="flex gap-2">
-              <button onClick={() => setApiModal(false)} className="btn-secondary">إلغاء</button>
-              <button onClick={handleSaveApiSettings} className="btn-primary">حفظ مشفر 🔒</button>
+              <button onClick={() => setApiModal(false)} className="btn-secondary">
+                إلغاء
+              </button>
+              <button onClick={handleSaveApiSettings} className="btn-primary">
+                حفظ مشفر 🔒
+              </button>
             </div>
           </div>
         </div>
