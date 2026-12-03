@@ -1,28 +1,39 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
+  AiCostEstimate,
   ApproveBatchResult,
   BackupManifest,
   CleanResult,
+  ClientDetails,
   ClientRecord,
+  ClientYearMonth,
   DashboardSummary,
   DataStats,
+  DeliveryZipResult,
+  DuplicateGroup,
   FavoriteRecord,
   LeftoverCleanupResult,
   LeftoverFolderCandidate,
   MigrationExecutionResult,
   MigrationPlan,
+  OrganizerRule,
+  PlannedFileMove,
   PublicSettings,
   RecentRecord,
   RenameExecutionResult,
   RenamerItem,
   RenamerOptions,
   ReviewDesignItem,
+  ReviewMeta,
   ScannedClientFolder,
   SettingsPatch,
+  SocialExportResult,
+  TaskRecord,
   TempFolderItem,
   TemplateInfo,
   TemplatePreview,
+  TimeEntryRecord,
   UndoExecutionResult,
   UndoSessionSummary,
   UpdateCheckResult,
@@ -44,10 +55,15 @@ export const api = {
   },
 
   // Dashboard
-  getDashboardSummary: () => invoke<DashboardSummary>("get_dashboard_summary"),
+  getDashboardSummary: (forceRefresh = false) =>
+    invoke<DashboardSummary>("get_dashboard_summary", { forceRefresh }),
 
   // Clients
   listClients: () => invoke<ClientRecord[]>("list_clients"),
+  getClientYearsMonths: (clientRoot: string) =>
+    invoke<ClientYearMonth[]>("get_client_years_months", { clientRoot }),
+  getClientDetails: (clientId: string) =>
+    invoke<ClientDetails>("get_client_details", { clientId }),
   createClient: (args: {
     baseDir: string;
     name: string;
@@ -94,8 +110,20 @@ export const api = {
     invoke<string>("approve_review_file", { filepath }),
   approveReviewBatch: (filepaths: string[]) =>
     invoke<ApproveBatchResult>("approve_review_batch", { filepaths }),
+  undoApproveReviewFile: (approvedPath: string, originalPath: string) =>
+    invoke<string>("undo_approve_review_file", { approvedPath, originalPath }),
+  updateReviewStatus: (filepath: string, status: string, note: string) =>
+    invoke<ReviewMeta>("update_review_status", { filepath, status, note }),
   setReviewTag: (filepath: string, tag: string | null) =>
     invoke<void>("set_review_tag", { filepath, tag }),
+  exportClientDeliveryZip: (args: {
+    clientRoot: string;
+    clientCode: string;
+    clientName: string;
+    outputDir?: string;
+  }) => invoke<DeliveryZipResult>("export_client_delivery_zip", args),
+  exportSocialVariants: (filepath: string, ratios: string[], addWatermark: boolean) =>
+    invoke<SocialExportResult>("export_social_variants", { filepath, ratios, addWatermark }),
 
   // Temp Cleaner
   scanTempFolders: () => invoke<TempFolderItem[]>("scan_temp_folders"),
@@ -127,6 +155,23 @@ export const api = {
     invoke<ScannedClientFolder[]>("scan_organizer_path", { dirPath, mode }),
   buildOrganizerPlan: (client: ScannedClientFolder, globalMode: "COPY" | "MOVE") =>
     invoke<MigrationPlan>("build_organizer_plan", { client, globalMode }),
+  detectOrganizerDuplicates: (items: PlannedFileMove[]) =>
+    invoke<DuplicateGroup[]>("detect_organizer_duplicates", { items }),
+  estimateOrganizerAiCost: (plan: MigrationPlan) =>
+    invoke<AiCostEstimate>("estimate_organizer_ai_cost", { plan }),
+  listOrganizerRules: () => invoke<OrganizerRule[]>("list_organizer_rules"),
+  saveOrganizerRules: (rules: OrganizerRule[]) =>
+    invoke<OrganizerRule[]>("save_organizer_rules", { rules }),
+
+  // Tasks & Time Tracker
+  listTasks: () => invoke<TaskRecord[]>("list_tasks"),
+  upsertTask: (task: TaskRecord) => invoke<TaskRecord>("upsert_task", { task }),
+  deleteTask: (taskId: string) => invoke<void>("delete_task", { taskId }),
+  listTimeEntries: () => invoke<TimeEntryRecord[]>("list_time_entries"),
+  addTimeEntry: (entry: TimeEntryRecord) =>
+    invoke<TimeEntryRecord>("add_time_entry", { entry }),
+  deleteTimeEntry: (entryId: string) =>
+    invoke<void>("delete_time_entry", { entryId }),
   analyzeOrganizerWithAi: (plan: MigrationPlan) =>
     invoke<MigrationPlan>("analyze_organizer_with_ai", { plan }),
   executeOrganizerPlan: (plan: MigrationPlan) =>

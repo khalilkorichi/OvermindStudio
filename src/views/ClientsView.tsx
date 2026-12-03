@@ -19,13 +19,15 @@ import {
   X,
   Users,
   Clock,
+  Info,
 } from "lucide-react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { api, ARABIC_MONTHS } from "../api";
-import type { ClientRecord } from "../types";
+import type { ClientRecord, ToastAction } from "../types";
 import { Modal } from "../components/Modal";
 import { Pagination } from "../components/Pagination";
 import { ThumbImage } from "../components/ThumbImage";
+import { ClientDetailModal } from "../components/ClientDetailModal";
 
 type SortBy = "name" | "created_at" | "last_accessed" | "code";
 type SortDir = "asc" | "desc";
@@ -44,8 +46,13 @@ function formatShortDate(iso: string): string {
 
 export const ClientsView: React.FC<{
   onOpenRenamer: () => void;
-  onNotify: (msg: string, level?: "info" | "success" | "warning" | "error") => void;
-}> = ({ onOpenRenamer, onNotify }) => {
+  onNotify: (
+    msg: string,
+    level?: "info" | "success" | "warning" | "error",
+    action?: ToastAction
+  ) => void;
+  openNewSignal?: number;
+}> = ({ onOpenRenamer, onNotify, openNewSignal = 0 }) => {
   const [clients, setClients] = useState<ClientRecord[]>([]);
   const [query, setQuery] = useState("");
   const [sortBy, setSortBy] = useState<SortBy>(
@@ -79,6 +86,12 @@ export const ClientsView: React.FC<{
   const [projName, setProjName] = useState("");
 
   const [deleteTarget, setDeleteTarget] = useState<ClientRecord | null>(null);
+  const [deleteConfirmName, setDeleteConfirmName] = useState("");
+  const [detailTarget, setDetailTarget] = useState<ClientRecord | null>(null);
+
+  useEffect(() => {
+    if (openNewSignal > 0) setAddOpen(true);
+  }, [openNewSignal]);
 
   // Persist user sort/layout preferences
   useEffect(() => {
@@ -630,6 +643,13 @@ export const ClientsView: React.FC<{
                   فتح المجلد
                 </button>
                 <button
+                  onClick={() => setDetailTarget(c)}
+                  className="btn-secondary !py-1.5 !px-3 text-xs"
+                >
+                  <Info className="w-3.5 h-3.5 text-indigo-400" />
+                  التفاصيل والهوية
+                </button>
+                <button
                   onClick={() => setMonthTarget(c)}
                   className="btn-secondary !py-1.5 !px-3 text-xs"
                 >
@@ -708,6 +728,14 @@ export const ClientsView: React.FC<{
                 >
                   <FolderOpen className="w-3.5 h-3.5" />
                   فتح
+                </button>
+                <button
+                  onClick={() => setDetailTarget(c)}
+                  className="btn-secondary !py-1.5 !px-2.5 text-xs"
+                  title="تفاصيل العميل والهوية البصرية"
+                >
+                  <Info className="w-3.5 h-3.5 text-indigo-400" />
+                  التفاصيل
                 </button>
                 <button
                   onClick={() => setMonthTarget(c)}
@@ -971,12 +999,15 @@ export const ClientsView: React.FC<{
         </div>
       </Modal>
 
-      {/* Safe Delete Client Modal */}
+      {/* Safe Delete Client Modal (Typed Name Confirmation for Permanent Delete) */}
       <Modal
         open={!!deleteTarget}
         title={`حذف العميل: ${deleteTarget?.name ?? ""}`}
         subtitle={deleteTarget?.root_path}
-        onClose={() => setDeleteTarget(null)}
+        onClose={() => {
+          setDeleteTarget(null);
+          setDeleteConfirmName("");
+        }}
       >
         <div className="space-y-3">
           <p className="text-sm text-[var(--text-secondary)]">اختر طريقة الحذف المطلوبة:</p>
@@ -986,16 +1017,38 @@ export const ClientsView: React.FC<{
             </button>
             <button
               onClick={() => handleDelete("recycle")}
-              className="btn-secondary justify-between !border-amber-500/40 text-amber-400"
+              className="btn-secondary justify-between !border-amber-500/40 text-amber-500"
             >
               <span>نقل مجلد العميل إلى سلة المحذوفات (آمن)</span>
             </button>
-            <button onClick={() => handleDelete("permanent")} className="btn-danger justify-center">
-              حذف نهائي من القرص (لا يمكن التراجع)
-            </button>
+            <div className="pt-2 border-t border-[var(--border-subtle)] space-y-2">
+              <label className="block text-xs font-semibold text-rose-500">
+                للحذف النهائي من القرص (لا يمكن التراجع)، اكتب اسم العميل بالضبط:{" "}
+                <code className="px-1.5 py-0.5 rounded elevated">{deleteTarget?.name}</code>
+              </label>
+              <input
+                value={deleteConfirmName}
+                onChange={(e) => setDeleteConfirmName(e.target.value)}
+                className="input-field w-full text-xs"
+                placeholder={deleteTarget?.name}
+              />
+              <button
+                disabled={deleteConfirmName.trim() !== (deleteTarget?.name ?? "").trim()}
+                onClick={() => handleDelete("permanent")}
+                className="btn-danger justify-center w-full"
+              >
+                حذف نهائي من القرص (لا يمكن التراجع)
+              </button>
+            </div>
           </div>
         </div>
       </Modal>
+
+      <ClientDetailModal
+        client={detailTarget}
+        onClose={() => setDetailTarget(null)}
+        onNotify={onNotify}
+      />
     </div>
   );
 };

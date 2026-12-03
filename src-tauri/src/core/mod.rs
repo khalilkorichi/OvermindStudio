@@ -9,3 +9,4 @@ pub mod store;
 pub mod temp_cleaner;
 pub mod template_engine;
 pub mod updater;
+pub mod watcher;

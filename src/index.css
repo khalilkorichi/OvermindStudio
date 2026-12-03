@@ -13,13 +13,22 @@
     --bg-app: #f4f6fa;
     --bg-sidebar: #ffffff;
     --bg-card: #ffffff;
-    --bg-elevated: #f8fafc;
-    --bg-input: #f1f5f9;
-    --border-subtle: #e2e8f0;
-    --border-strong: #cbd5e1;
+    --bg-elevated: #f1f5f9;
+    --bg-input: #f8fafc;
+    --border-subtle: #dbe3ee;
+    --border-strong: #b8c5d9;
     --text-primary: #0f172a;
-    --text-secondary: #475569;
-    --text-muted: #64748b;
+    --text-secondary: #334155;
+    --text-muted: #526178;
+    --surface-tint: rgba(15, 23, 42, 0.05);
+    --badge-info-bg: rgba(79, 70, 229, 0.12);
+    --badge-info-text: #3730a3;
+    --badge-success-bg: rgba(5, 150, 105, 0.13);
+    --badge-success-text: #065f46;
+    --badge-warning-bg: rgba(217, 119, 6, 0.14);
+    --badge-warning-text: #92400e;
+    --badge-danger-bg: rgba(225, 29, 72, 0.12);
+    --badge-danger-text: #9f1239;
     --accent-1: #4f46e5;
     --accent-2: #3b82f6;
     --accent-ring: rgba(99, 102, 241, 0.22);
@@ -36,6 +45,15 @@
     --text-primary: #f1f5f9;
     --text-secondary: #cbd5e1;
     --text-muted: #8b95b0;
+    --surface-tint: rgba(255, 255, 255, 0.06);
+    --badge-info-bg: rgba(99, 102, 241, 0.18);
+    --badge-info-text: #a5b4fc;
+    --badge-success-bg: rgba(16, 185, 129, 0.18);
+    --badge-success-text: #6ee7b7;
+    --badge-warning-bg: rgba(245, 158, 11, 0.18);
+    --badge-warning-text: #fcd34d;
+    --badge-danger-bg: rgba(244, 63, 94, 0.18);
+    --badge-danger-text: #fda4af;
   }
 
   [data-accent="indigo"] { --accent-1: #4f46e5; --accent-2: #3b82f6; --accent-ring: rgba(99, 102, 241, 0.24); }
@@ -171,3 +189,37 @@
 }
 .btn-danger:hover { background-color: #dc2626; }
 .btn-danger:disabled { opacity: 0.5; cursor: not-allowed; }
+
+/* Keyboard Focus Accessibility */
+button:focus-visible,
+a:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--accent-1);
+  outline-offset: 2px;
+}
+
+/* Light-mode readable contrast overrides for legacy *-300 text utilities */
+html:not(.dark) .text-indigo-300,
+html:not(.dark) .text-indigo-200 { color: #3730a3 !important; }
+html:not(.dark) .text-emerald-300 { color: #065f46 !important; }
+html:not(.dark) .text-amber-300 { color: #92400e !important; }
+html:not(.dark) .text-rose-300,
+html:not(.dark) .text-rose-200 { color: #9f1239 !important; }
+html:not(.dark) .text-purple-300 { color: #6b21a8 !important; }
+html:not(.dark) .text-blue-300 { color: #1d4ed8 !important; }
+html:not(.dark) .text-cyan-300 { color: #0e7490 !important; }
+html:not(.dark) .text-slate-300 { color: #334155 !important; }
+
+/* Skeleton shimmer */
+@keyframes om-shimmer {
+  0% { opacity: 0.45; }
+  50% { opacity: 0.9; }
+  100% { opacity: 0.45; }
+}
+.skeleton {
+  background-color: var(--bg-elevated);
+  border-radius: 10px;
+  animation: om-shimmer 1.4s ease-in-out infinite;
+}

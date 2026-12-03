@@ -14,7 +14,10 @@ use super::client_manager::{
     month_folder_name, sanitize_windows_name, BRAND_ASSETS_SUBFOLDERS, MONTH_WORKFLOW_SUBFOLDERS,
 };
 use super::media::format_bytes;
-use super::store::{normalize_path_key, AppStore};
+use super::store::{normalize_path_key, AppStore, OrganizerRule};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::io::Read;
 
 pub const AVAILABLE_GEMINI_MODELS: &[&str] = &[
     "gemini-2.5-flash",
@@ -419,7 +422,74 @@ fn heuristic_category(file: &ScannedFile) -> (String, String) {
     )
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct DuplicateGroup {
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub size_human: String,
+    pub file_ids: Vec<String>,
+    pub file_paths: Vec<String>,
+    pub filenames: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AiCostEstimate {
+    pub total_files: usize,
+    pub files_to_analyze: usize,
+    pub batch_count: usize,
+    pub model: String,
+    pub estimated_input_tokens: usize,
+    pub estimated_output_tokens: usize,
+    pub estimated_cost_usd: f64,
+}
+
+fn match_custom_rule(file: &ScannedFile, rules: &[OrganizerRule]) -> Option<(String, String)> {
+    let lower_name = file.filename.to_lowercase();
+    let lower_rel = file.relative_path.to_lowercase();
+    let lower_ext = file.extension.to_lowercase();
+
+    for rule in rules {
+        if !rule.enabled || rule.pattern.trim().is_empty() {
+            continue;
+        }
+        let pat = rule.pattern.trim();
+        let matched = match rule.match_type.as_str() {
+            "ext" => lower_ext == pat.trim_start_matches('.').to_lowercase(),
+            "regex" => Regex::new(pat)
+                .map(|re| re.is_match(&file.filename) || re.is_match(&file.relative_path))
+                .unwrap_or(false),
+            _ => {
+                let lp = pat.to_lowercase();
+                lower_name.contains(&lp) || lower_rel.contains(&lp)
+            }
+        };
+        if matched {
+            let folder = category_to_rel_folder(
+                &rule.target_category,
+                file.detected_year,
+                file.detected_month,
+            );
+            let meaning = if rule.label.trim().is_empty() {
+                format!("قاعدة مخصصة: {}", rule.pattern)
+            } else {
+                format!("قاعدة: {}", rule.label)
+            };
+            return Some((folder, meaning));
+        }
+    }
+    None
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn build_heuristic_plan(client: &ScannedClientFolder, global_mode: &str) -> MigrationPlan {
+    build_heuristic_plan_with_rules(client, global_mode, &[])
+}
+
+pub fn build_heuristic_plan_with_rules(
+    client: &ScannedClientFolder,
+    global_mode: &str,
+    rules: &[OrganizerRule],
+) -> MigrationPlan {
     // Default mode is fast In-Place MOVE; COPY -> _Organized is secondary
     let is_copy = global_mode.eq_ignore_ascii_case("COPY");
     let mode = if is_copy { "COPY" } else { "MOVE" };
@@ -436,7 +506,8 @@ pub fn build_heuristic_plan(client: &ScannedClientFolder, global_mode: &str) -> 
 
     let mut items = Vec::with_capacity(client.files.len());
     for f in &client.files {
-        let (target_rel_folder, meaning) = heuristic_category(f);
+        let (target_rel_folder, meaning) =
+            match_custom_rule(f, rules).unwrap_or_else(|| heuristic_category(f));
         let ym_prefix = format!("{}\\{}", f.detected_year, month_folder_name(f.detected_month));
         for sub in MONTH_WORKFLOW_SUBFOLDERS {
             folder_set.insert(format!("{ym_prefix}\\{sub}"));
@@ -468,6 +539,100 @@ pub fn build_heuristic_plan(client: &ScannedClientFolder, global_mode: &str) -> 
         ai_summary: String::new(),
         precreated_folders: folder_set.into_iter().collect(),
         items,
+    }
+}
+
+/// Fast two-stage duplicate detector: groups by exact byte size first, then hashes only same-size candidates with SHA-256.
+pub fn detect_duplicate_files(items: &[PlannedFileMove]) -> Vec<DuplicateGroup> {
+    let mut by_size: HashMap<u64, Vec<&PlannedFileMove>> = HashMap::new();
+    for it in items {
+        if it.size_bytes > 0 {
+            by_size.entry(it.size_bytes).or_default().push(it);
+        }
+    }
+
+    let mut by_hash: HashMap<String, Vec<&PlannedFileMove>> = HashMap::new();
+    let mut buf = [0u8; 65536];
+
+    for (_sz, group) in by_size {
+        if group.len() < 2 {
+            continue;
+        }
+        for it in group {
+            let Ok(mut f) = fs::File::open(&it.source_path) else {
+                continue;
+            };
+            let mut hasher = Sha256::new();
+            let mut ok = true;
+            loop {
+                match f.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => hasher.update(&buf[..n]),
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                let digest = format!("{:x}", hasher.finalize());
+                by_hash.entry(digest).or_default().push(it);
+            }
+        }
+    }
+
+    let mut groups: Vec<DuplicateGroup> = by_hash
+        .into_iter()
+        .filter(|(_, v)| v.len() >= 2)
+        .map(|(sha256, v)| {
+            let size_bytes = v[0].size_bytes;
+            DuplicateGroup {
+                sha256,
+                size_bytes,
+                size_human: format_bytes(size_bytes),
+                file_ids: v.iter().map(|x| x.id.clone()).collect(),
+                file_paths: v.iter().map(|x| x.source_path.clone()).collect(),
+                filenames: v.iter().map(|x| x.filename.clone()).collect(),
+            }
+        })
+        .collect();
+
+    groups.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+    groups
+}
+
+/// Estimates batch count, tokens, and approximate USD cost before sending a plan to Gemini AI.
+pub fn estimate_ai_plan_cost(plan: &MigrationPlan, model: &str) -> AiCostEstimate {
+    let chunk_size = 60usize;
+    let total_files = plan.items.len();
+    let files_to_analyze = plan.items.iter().filter(|i| !i.user_modified).count();
+    let batch_count = if files_to_analyze == 0 {
+        0
+    } else {
+        files_to_analyze.div_ceil(chunk_size)
+    };
+
+    // ~45 input tokens per file + ~220 prompt overhead per batch; ~55 output tokens per file
+    let estimated_input_tokens = files_to_analyze * 45 + batch_count * 220;
+    let estimated_output_tokens = files_to_analyze * 55 + batch_count * 60;
+
+    // Approximate per-1M token pricing (USD)
+    let (in_per_m, out_per_m) = match model {
+        m if m.contains("flash-lite") => (0.10, 0.40),
+        m if m.contains("2.5-pro") => (1.25, 10.0),
+        _ => (0.30, 2.50), // gemini-2.5-flash / 2.0-flash
+    };
+    let estimated_cost_usd = (estimated_input_tokens as f64 / 1_000_000.0) * in_per_m
+        + (estimated_output_tokens as f64 / 1_000_000.0) * out_per_m;
+
+    AiCostEstimate {
+        total_files,
+        files_to_analyze,
+        batch_count,
+        model: model.to_string(),
+        estimated_input_tokens,
+        estimated_output_tokens,
+        estimated_cost_usd,
     }
 }
 

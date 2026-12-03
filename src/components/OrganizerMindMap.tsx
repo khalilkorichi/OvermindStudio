@@ -612,57 +612,107 @@ export const OrganizerMindMap: React.FC<{
         </div>
       )}
 
-      {/* Interactive Dotted Mind-Map Canvas */}
-      <div
-        ref={viewportRef}
-        onMouseDown={handleCanvasMouseDown}
-        onMouseMove={handleCanvasMouseMove}
-        onMouseUp={stopPan}
-        onMouseLeave={stopPan}
-        className="overflow-auto h-[58vh] p-6 cursor-grab active:cursor-grabbing select-none"
-        style={{
-          backgroundImage:
-            "radial-gradient(circle, rgba(128,140,175,0.22) 1px, transparent 1px)",
-          backgroundSize: "20px 20px",
-        }}
-      >
+      {/* Interactive Dotted Mind-Map Canvas (Ctrl + Wheel Zoom + Minimap Overlay) */}
+      <div className="relative">
         <div
-          className="inline-flex items-center origin-top-right transition-transform duration-150"
-          style={{ transform: `scale(${zoom})` }}
+          ref={viewportRef}
+          onWheel={(e) => {
+            if (e.ctrlKey) {
+              e.preventDefault();
+              const delta = e.deltaY < 0 ? 0.08 : -0.08;
+              setZoom((z) => Math.min(1.4, Math.max(0.5, +(z + delta).toFixed(2))));
+            }
+          }}
+          onMouseDown={handleCanvasMouseDown}
+          onMouseMove={handleCanvasMouseMove}
+          onMouseUp={stopPan}
+          onMouseLeave={stopPan}
+          className="overflow-auto h-[58vh] p-6 cursor-grab active:cursor-grabbing select-none"
+          style={{
+            backgroundImage:
+              "radial-gradient(circle, rgba(128,140,175,0.22) 1px, transparent 1px)",
+            backgroundSize: "20px 20px",
+          }}
         >
-          {/* Root Client Hub Node */}
           <div
-            data-mind-interactive="true"
-            className="rounded-2xl p-4 min-w-[210px] accent-gradient text-white shadow-xl border border-white/20 shrink-0"
+            className="inline-flex items-center origin-top-right transition-transform duration-150"
+            style={{ transform: `scale(${zoom})` }}
           >
-            <div className="text-[10px] uppercase tracking-wider opacity-80 font-semibold">
-              مركز تنظيم العميل
+            {/* Root Client Hub Node */}
+            <div
+              data-mind-interactive="true"
+              className="rounded-2xl p-4 min-w-[210px] accent-gradient text-white shadow-xl border border-white/20 shrink-0"
+            >
+              <div className="text-[10px] uppercase tracking-wider opacity-80 font-semibold">
+                مركز تنظيم العميل
+              </div>
+              <div className="text-base font-extrabold mt-0.5 truncate max-w-[220px]">
+                {plan.client_name}
+              </div>
+              <div className="flex items-center gap-2 mt-2.5 text-[11px] bg-black/20 rounded-lg px-2.5 py-1.5">
+                <span>{filteredItems.length} ملف</span>
+                <span>•</span>
+                <span>{formatBytes(totalBytes)}</span>
+                <span>•</span>
+                <span className="font-bold">{plan.global_mode}</span>
+              </div>
             </div>
-            <div className="text-base font-extrabold mt-0.5 truncate max-w-[220px]">
-              {plan.client_name}
+
+            {/* Primary Branch Tree */}
+            {roots.length === 0 ? (
+              <div className="mr-8 card p-6 text-xs text-[var(--text-muted)]">
+                لا توجد ملفات مطابقة للبحث الحالي
+              </div>
+            ) : (
+              <div className="flex flex-col justify-center">
+                {roots.map((r, idx) =>
+                  renderNode(r, idx === 0, idx === roots.length - 1, roots.length === 1)
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Interactive Minimap Overlay */}
+        {roots.length > 0 && (
+          <div className="hidden md:block absolute bottom-3 left-3 w-48 rounded-xl bg-[var(--bg-card)]/90 border border-[var(--border-subtle)] backdrop-blur-md p-2.5 shadow-lg text-[10px]">
+            <div className="flex items-center justify-between font-bold text-[var(--text-muted)] mb-1.5">
+              <span>خريطة مصغّرة (Minimap)</span>
+              <span>{Math.round(zoom * 100)}%</span>
             </div>
-            <div className="flex items-center gap-2 mt-2.5 text-[11px] bg-black/20 rounded-lg px-2.5 py-1.5">
-              <span>{filteredItems.length} ملف</span>
-              <span>•</span>
-              <span>{formatBytes(totalBytes)}</span>
-              <span>•</span>
-              <span className="font-bold">{plan.global_mode}</span>
+            <div className="space-y-1 max-h-24 overflow-y-auto">
+              {roots.map((r) => {
+                const meta = getFolderDisplayMeta(r.segment);
+                const pct =
+                  filteredItems.length > 0
+                    ? Math.max(8, Math.round((r.totalFiles / filteredItems.length) * 100))
+                    : 8;
+                return (
+                  <button
+                    key={r.key}
+                    onClick={() => {
+                      setCollapsed((prev) => ({ ...prev, [r.key]: false }));
+                      if (viewportRef.current) {
+                        viewportRef.current.scrollTo({ top: 0, behavior: "smooth" });
+                      }
+                    }}
+                    className="w-full text-right flex items-center gap-1.5 hover:bg-[var(--bg-elevated)] rounded px-1 py-0.5 cursor-pointer"
+                  >
+                    <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: meta.color }} />
+                    <span className="truncate flex-1">{r.segment}</span>
+                    <span className="text-[9px] text-[var(--text-muted)]">{r.totalFiles}</span>
+                    <span className="w-10 h-1.5 rounded-full elevated overflow-hidden shrink-0">
+                      <span
+                        className="block h-full rounded-full"
+                        style={{ width: `${pct}%`, backgroundColor: meta.color }}
+                      />
+                    </span>
+                  </button>
+                );
+              })}
             </div>
           </div>
-
-          {/* Primary Branch Tree */}
-          {roots.length === 0 ? (
-            <div className="mr-8 card p-6 text-xs text-[var(--text-muted)]">
-              لا توجد ملفات مطابقة للبحث الحالي
-            </div>
-          ) : (
-            <div className="flex flex-col justify-center">
-              {roots.map((r, idx) =>
-                renderNode(r, idx === 0, idx === roots.length - 1, roots.length === 1)
-              )}
-            </div>
-          )}
-        </div>
+        )}
       </div>
     </div>
   );

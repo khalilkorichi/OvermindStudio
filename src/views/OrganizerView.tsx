@@ -27,14 +27,20 @@ import {
   CheckCircle2,
   ShieldAlert,
   RefreshCw,
+  Files,
+  SlidersHorizontal,
+  Plus,
 } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "../api";
 import type {
+  AiCostEstimate,
+  DuplicateGroup,
   LeftoverFolderCandidate,
   MigrationExecutionResult,
   MigrationPlan,
   MigrationProgressPayload,
+  OrganizerRule,
   PlannedFileMove,
   ScannedClientFolder,
   UndoSessionSummary,
@@ -92,6 +98,19 @@ export const OrganizerView: React.FC<{
   const [moveModalIds, setMoveModalIds] = useState<string[] | null>(null);
   const [moveTargetFolder, setMoveTargetFolder] = useState("");
   const [postResult, setPostResult] = useState<MigrationExecutionResult | null>(null);
+
+  // New: Pre-Execution Confirm, Duplicate Detector, AI Cost Estimator, Custom Rules
+  const [confirmExecOpen, setConfirmExecOpen] = useState(false);
+  const [dupModalOpen, setDupModalOpen] = useState(false);
+  const [dupScanning, setDupScanning] = useState(false);
+  const [dupGroups, setDupGroups] = useState<DuplicateGroup[]>([]);
+  const [aiEstimate, setAiEstimate] = useState<AiCostEstimate | null>(null);
+  const [rulesModalOpen, setRulesModalOpen] = useState(false);
+  const [rules, setRules] = useState<OrganizerRule[]>([]);
+  const [newRulePattern, setNewRulePattern] = useState("");
+  const [newRuleMatch, setNewRuleMatch] = useState<"contains" | "ext" | "regex">("contains");
+  const [newRuleCategory, setNewRuleCategory] = useState("02_In_Review");
+  const [newRuleLabel, setNewRuleLabel] = useState("");
 
   useEffect(() => {
     api.getGeminiModels().then(setModels).catch(() => {});
@@ -188,8 +207,19 @@ export const OrganizerView: React.FC<{
     });
   };
 
+  const handleRequestAiAnalyze = async () => {
+    if (!plan) return;
+    try {
+      const est = await api.estimateOrganizerAiCost(plan);
+      setAiEstimate(est);
+    } catch {
+      handleAnalyzeAi();
+    }
+  };
+
   const handleAnalyzeAi = async () => {
     if (!plan) return;
+    setAiEstimate(null);
     setAnalyzing(true);
     try {
       const enriched = await api.analyzeOrganizerWithAi(plan);
@@ -199,6 +229,80 @@ export const OrganizerView: React.FC<{
       onNotify(`فشل التحليل بالذكاء الاصطناعي: ${e}`, "error");
     } finally {
       setAnalyzing(false);
+    }
+  };
+
+  const handleScanDuplicates = async () => {
+    if (!plan) return;
+    setDupModalOpen(true);
+    setDupScanning(true);
+    try {
+      const groups = await api.detectOrganizerDuplicates(plan.items);
+      setDupGroups(groups);
+    } catch (e) {
+      onNotify(`فشل فحص المكررات: ${e}`, "error");
+    } finally {
+      setDupScanning(false);
+    }
+  };
+
+  const handleSkipAllDuplicates = () => {
+    if (!plan || dupGroups.length === 0) return;
+    const skipIds = new Set<string>();
+    for (const g of dupGroups) {
+      // Keep the first copy, mark remaining exact duplicates as SKIP
+      for (const id of g.file_ids.slice(1)) skipIds.add(id);
+    }
+    setPlan({
+      ...plan,
+      items: plan.items.map((it) =>
+        skipIds.has(it.id) ? { ...it, action: "SKIP", user_modified: true } : it
+      ),
+    });
+    setDupModalOpen(false);
+    onNotify(`تم تخطي ${skipIds.size} ملف مكرر مع الإبقاء على نسخة واحدة لكل ملف`, "success");
+  };
+
+  const openRulesManager = async () => {
+    setRulesModalOpen(true);
+    try {
+      setRules(await api.listOrganizerRules());
+    } catch {}
+  };
+
+  const handleAddRule = async () => {
+    if (!newRulePattern.trim()) return;
+    const next: OrganizerRule[] = [
+      ...rules,
+      {
+        id: `${Date.now()}`,
+        pattern: newRulePattern.trim(),
+        match_type: newRuleMatch,
+        target_category: newRuleCategory,
+        enabled: true,
+        label: newRuleLabel.trim(),
+      },
+    ];
+    try {
+      const saved = await api.saveOrganizerRules(next);
+      setRules(saved);
+      setNewRulePattern("");
+      setNewRuleLabel("");
+      if (activeClient) {
+        setPlan(await api.buildOrganizerPlan(activeClient, globalMode));
+      }
+      onNotify("تم حفظ القاعدة المخصصة وتطبيقها على الخطة", "success");
+    } catch (e) {
+      onNotify(`${e}`, "error");
+    }
+  };
+
+  const handleDeleteRule = async (id: string) => {
+    const next = rules.filter((r) => r.id !== id);
+    const saved = await api.saveOrganizerRules(next);
+    setRules(saved);
+    if (activeClient) {
+      setPlan(await api.buildOrganizerPlan(activeClient, globalMode));
     }
   };
 
@@ -593,6 +697,10 @@ export const OrganizerView: React.FC<{
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <button onClick={openRulesManager} className="btn-secondary">
+            <SlidersHorizontal className="w-4 h-4 text-emerald-400" />
+            قواعد مخصصة
+          </button>
           <button onClick={() => setApiModal(true)} className="btn-secondary">
             <Settings className="w-4 h-4 text-[var(--accent-1)]" />
             إعدادات Gemini AI
@@ -705,15 +813,28 @@ export const OrganizerView: React.FC<{
                       </div>
 
                       <button
-                        onClick={handleAnalyzeAi}
+                        onClick={handleScanDuplicates}
+                        className="btn-secondary"
+                        title="كشف الملفات المكررة بمقارنة البصمة SHA-256"
+                      >
+                        <Files className="w-4 h-4 text-amber-400" />
+                        كشف المكررات
+                      </button>
+
+                      <button
+                        onClick={handleRequestAiAnalyze}
                         disabled={analyzing}
-                        className="btn-secondary !border-indigo-500/50 text-indigo-300"
+                        className="btn-secondary !border-indigo-500/50 text-indigo-700 dark:text-indigo-300"
                       >
                         <Sparkles className={`w-4 h-4 ${analyzing ? "animate-spin" : ""}`} />
                         {analyzing ? "جاري التحليل..." : "تحليل بـ Gemini AI"}
                       </button>
 
-                      <button onClick={handleExecute} disabled={executing} className="btn-success">
+                      <button
+                        onClick={() => setConfirmExecOpen(true)}
+                        disabled={executing}
+                        className="btn-success"
+                      >
                         <Play className="w-4 h-4" />
                         {globalMode === "MOVE"
                           ? `اعتماد وتنظيم مباشر (${plan.items.filter((i) => i.action !== "SKIP").length})`
@@ -1499,6 +1620,276 @@ export const OrganizerView: React.FC<{
               </div>
             </>
           )}
+        </div>
+      </Modal>
+
+      {/* Pre-Execution Summary Confirmation Modal */}
+      <Modal
+        open={confirmExecOpen && !!plan}
+        title={
+          globalMode === "MOVE"
+            ? "تأكيد التنظيم المباشر (In-Place MOVE)"
+            : "تأكيد النسخ المنظم (_Organized)"
+        }
+        subtitle={plan?.target_root}
+        onClose={() => setConfirmExecOpen(false)}
+        widthClass="max-w-xl"
+      >
+        {plan && (() => {
+          const activeItems = plan.items.filter((i) => i.action !== "SKIP");
+          const skippedCount = plan.items.length - activeItems.length;
+          const renamedItems = activeItems.filter((i) => i.clean_name !== i.filename);
+          const byFolder = new Map<string, number>();
+          for (const it of activeItems) {
+            byFolder.set(it.target_rel_folder, (byFolder.get(it.target_rel_folder) ?? 0) + 1);
+          }
+          const folderRows = Array.from(byFolder.entries()).sort((a, b) => b[1] - a[1]);
+          return (
+            <div className="space-y-4 text-xs">
+              <div className="grid grid-cols-3 gap-2 text-center">
+                <div className="elevated p-3 rounded-xl">
+                  <div className="text-[var(--text-muted)]">سيتم نقله/نسخه</div>
+                  <div className="text-lg font-bold text-emerald-500">{activeItems.length}</div>
+                </div>
+                <div className="elevated p-3 rounded-xl">
+                  <div className="text-[var(--text-muted)]">متخطّى (SKIP)</div>
+                  <div className="text-lg font-bold text-amber-500">{skippedCount}</div>
+                </div>
+                <div className="elevated p-3 rounded-xl">
+                  <div className="text-[var(--text-muted)]">سيُعاد تسميته</div>
+                  <div className="text-lg font-bold text-indigo-500">{renamedItems.length}</div>
+                </div>
+              </div>
+
+              <div className="elevated rounded-xl p-3 space-y-1.5 max-h-40 overflow-y-auto">
+                <div className="font-bold text-[var(--text-muted)] mb-1">
+                  توزيع الملفات على المجلدات الوجهة ({folderRows.length} مجلد):
+                </div>
+                {folderRows.map(([folder, cnt]) => (
+                  <div key={folder} className="flex items-center justify-between gap-2">
+                    <span className="truncate font-mono" dir="ltr">
+                      📁 {folder}
+                    </span>
+                    <span className="font-bold shrink-0">{cnt} ملف</span>
+                  </div>
+                ))}
+              </div>
+
+              {renamedItems.length > 0 && (
+                <div className="elevated rounded-xl p-3 space-y-1 max-h-28 overflow-y-auto">
+                  <div className="font-bold text-indigo-500">
+                    ملفات سيتم تعديل أسمائها ({renamedItems.length}):
+                  </div>
+                  {renamedItems.slice(0, 8).map((r) => (
+                    <div key={r.id} className="truncate" dir="ltr">
+                      {r.filename} → <strong>{r.clean_name}</strong>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-[var(--border-subtle)]">
+                <button onClick={() => setConfirmExecOpen(false)} className="btn-secondary">
+                  مراجعة الخطة
+                </button>
+                <button
+                  onClick={() => {
+                    setConfirmExecOpen(false);
+                    handleExecute();
+                  }}
+                  className="btn-success"
+                >
+                  <Play className="w-4 h-4" />
+                  تأكيد والتنفيذ الآن
+                </button>
+              </div>
+            </div>
+          );
+        })()}
+      </Modal>
+
+      {/* AI Cost & Batch Estimator Confirmation Modal */}
+      <Modal
+        open={!!aiEstimate}
+        title="تقدير التحليل بالذكاء الاصطناعي (Gemini AI)"
+        subtitle={aiEstimate ? `النموذج: ${aiEstimate.model}` : ""}
+        onClose={() => setAiEstimate(null)}
+      >
+        {aiEstimate && (
+          <div className="space-y-4 text-xs">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center">
+              <div className="elevated p-3 rounded-xl">
+                <div className="text-[var(--text-muted)]">ملفات للتحليل</div>
+                <div className="text-base font-bold">{aiEstimate.files_to_analyze}</div>
+              </div>
+              <div className="elevated p-3 rounded-xl">
+                <div className="text-[var(--text-muted)]">عدد الطلبات</div>
+                <div className="text-base font-bold text-indigo-500">{aiEstimate.batch_count}</div>
+              </div>
+              <div className="elevated p-3 rounded-xl">
+                <div className="text-[var(--text-muted)]">التوكنز التقريبية</div>
+                <div className="text-base font-bold">
+                  {(aiEstimate.estimated_input_tokens + aiEstimate.estimated_output_tokens).toLocaleString()}
+                </div>
+              </div>
+              <div className="elevated p-3 rounded-xl">
+                <div className="text-[var(--text-muted)]">التكلفة التقريبية</div>
+                <div className="text-base font-bold text-emerald-500">
+                  ${aiEstimate.estimated_cost_usd.toFixed(4)}
+                </div>
+              </div>
+            </div>
+            <p className="text-[var(--text-muted)]">
+              يتم إرسال أسماء ومسارات الملفات غير المعدّلة يدوياً فقط بدفعات (60 ملفاً لكل طلب) مع الحفاظ الكامل على تعديلاتك.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button onClick={() => setAiEstimate(null)} className="btn-secondary">
+                إلغاء
+              </button>
+              <button onClick={handleAnalyzeAi} className="btn-primary">
+                <Sparkles className="w-4 h-4" />
+                بدء التحليل الآن
+              </button>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* Duplicate Files Detector Modal */}
+      <Modal
+        open={dupModalOpen}
+        title="كشف الملفات المكررة (SHA-256)"
+        subtitle="مقارنة دقيقة للمحتوى بالبصمة قبل التنظيم"
+        onClose={() => setDupModalOpen(false)}
+        widthClass="max-w-2xl"
+      >
+        <div className="space-y-4 text-xs">
+          {dupScanning ? (
+            <div className="py-8 text-center text-[var(--text-muted)]">
+              جاري فحص ومقارنة بصمات الملفات...
+            </div>
+          ) : dupGroups.length === 0 ? (
+            <div className="p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-emerald-700 dark:text-emerald-300 flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>لا توجد أي ملفات مكررة في هذا المجلد!</span>
+            </div>
+          ) : (
+            <>
+              <div className="space-y-2 max-h-64 overflow-y-auto">
+                {dupGroups.map((g) => (
+                  <div key={g.sha256} className="elevated rounded-xl p-3 space-y-1">
+                    <div className="flex items-center justify-between font-bold">
+                      <span>{g.filenames.length} نسخ متطابقة</span>
+                      <span className="text-amber-500">{g.size_human} للنسخة</span>
+                    </div>
+                    {g.file_paths.map((fp, idx) => (
+                      <div key={fp} className="truncate text-[11px] text-[var(--text-muted)]" dir="ltr">
+                        {idx === 0 ? "✓ [يُحتفظ بها] " : "× [مكرر] "}
+                        {fp}
+                      </div>
+                    ))}
+                  </div>
+                ))}
+              </div>
+              <div className="flex justify-end gap-2">
+                <button onClick={() => setDupModalOpen(false)} className="btn-secondary">
+                  إغلاق
+                </button>
+                <button onClick={handleSkipAllDuplicates} className="btn-primary">
+                  تخطي جميع النسخ المكررة (SKIP)
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      </Modal>
+
+      {/* Custom Classification Rules Modal */}
+      <Modal
+        open={rulesModalOpen}
+        title="قواعد التصنيف المخصصة (تُطبَّق قبل الذكاء الاصطناعي)"
+        subtitle="وجّه أي ملفات مطابقة لنمط معين تلقائياً إلى المجلد الذي تختاره"
+        onClose={() => setRulesModalOpen(false)}
+        widthClass="max-w-2xl"
+      >
+        <div className="space-y-4 text-xs">
+          <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+            <input
+              value={newRulePattern}
+              onChange={(e) => setNewRulePattern(e.target.value)}
+              placeholder="النمط (مثال: story أو aep)"
+              className="input-field sm:col-span-4"
+            />
+            <select
+              value={newRuleMatch}
+              onChange={(e) => setNewRuleMatch(e.target.value as "contains" | "ext" | "regex")}
+              className="input-field sm:col-span-3"
+            >
+              <option value="contains">يحتوي النص</option>
+              <option value="ext">الامتداد (ext)</option>
+              <option value="regex">تعبير Regex</option>
+            </select>
+            <select
+              value={newRuleCategory}
+              onChange={(e) => setNewRuleCategory(e.target.value)}
+              className="input-field sm:col-span-3"
+              dir="ltr"
+            >
+              {[
+                "01_Logos",
+                "02_Fonts",
+                "03_Colors_Guidelines",
+                "04_Mockups_References",
+                "00_Resources",
+                "01_Sources_PSD",
+                "01_Sources_AI",
+                "02_In_Review",
+                "03_Approved",
+                "_TEMP",
+              ].map((cat) => (
+                <option key={cat} value={cat}>
+                  {cat}
+                </option>
+              ))}
+            </select>
+            <button onClick={handleAddRule} className="btn-primary sm:col-span-2">
+              <Plus className="w-3.5 h-3.5" />
+              إضافة
+            </button>
+          </div>
+
+          <div className="space-y-1.5 max-h-56 overflow-y-auto">
+            {rules.length === 0 ? (
+              <div className="py-6 text-center text-[var(--text-muted)]">
+                لا توجد قواعد مخصصة بعد — أضف قاعدة مثل: pattern = <code>story</code> → <code>02_In_Review</code>
+              </div>
+            ) : (
+              rules.map((r) => (
+                <div
+                  key={r.id}
+                  className="elevated rounded-xl px-3 py-2 flex items-center justify-between gap-2"
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 font-bold">
+                      {r.match_type}
+                    </span>
+                    <code className="font-mono font-bold truncate">{r.pattern}</code>
+                    <span>→</span>
+                    <code className="font-mono text-emerald-600 dark:text-emerald-300" dir="ltr">
+                      {r.target_category}
+                    </code>
+                  </div>
+                  <button
+                    onClick={() => handleDeleteRule(r.id)}
+                    aria-label="حذف القاعدة"
+                    className="p-1.5 rounded text-[var(--text-muted)] hover:text-rose-500 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
         </div>
       </Modal>
 

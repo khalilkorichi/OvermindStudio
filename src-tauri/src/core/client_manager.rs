@@ -1,6 +1,13 @@
+use chrono::{DateTime, Local};
+use regex::Regex;
 use serde::Serialize;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use walkdir::WalkDir;
+
+use super::media::format_bytes;
+use super::store::ClientRecord;
 
 pub const BRAND_ASSETS_SUBFOLDERS: &[&str] = &[
     "01_Logos",
@@ -168,6 +175,203 @@ pub fn list_client_years_months(client_root: &str) -> Vec<ClientYearMonth> {
     }
     results.sort_by(|a, b| b.year.cmp(&a.year));
     results
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ClientRecentFile {
+    pub filename: String,
+    pub filepath: String,
+    pub relative_path: String,
+    pub extension: String,
+    pub size_human: String,
+    pub modified_at: String,
+    pub is_image: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BrandIdentityCard {
+    pub brand_root: String,
+    pub exists: bool,
+    pub logos: Vec<String>,
+    pub fonts: Vec<String>,
+    pub colors: Vec<String>,
+    pub guidelines: Vec<String>,
+    pub mockups: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ClientDetails {
+    pub client: ClientRecord,
+    pub years_months: Vec<ClientYearMonth>,
+    pub total_files: usize,
+    pub total_size_bytes: u64,
+    pub total_size_human: String,
+    pub pending_reviews_count: usize,
+    pub approved_count: usize,
+    pub recent_files: Vec<ClientRecentFile>,
+    pub brand: BrandIdentityCard,
+}
+
+pub fn inspect_client_details(client: &ClientRecord) -> ClientDetails {
+    let root = Path::new(&client.root_path);
+    let years_months = list_client_years_months(&client.root_path);
+
+    let mut total_files = 0usize;
+    let mut total_size_bytes = 0u64;
+    let mut pending_reviews_count = 0usize;
+    let mut approved_count = 0usize;
+    let mut recent_candidates: Vec<(std::time::SystemTime, ClientRecentFile)> = Vec::new();
+
+    const IMG_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tiff", "tif"];
+
+    if root.exists() {
+        for entry in WalkDir::new(root).follow_links(false).into_iter().flatten() {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if fname.starts_with('.')
+                || fname.eq_ignore_ascii_case("thumbs.db")
+                || fname.eq_ignore_ascii_case("desktop.ini")
+            {
+                continue;
+            }
+            total_files += 1;
+            let meta = entry.metadata().ok();
+            let sz = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            total_size_bytes += sz;
+
+            let p = entry.path();
+            if p.ancestors().any(|a| {
+                a.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.eq_ignore_ascii_case("02_In_Review"))
+                    .unwrap_or(false)
+            }) {
+                pending_reviews_count += 1;
+            } else if p.ancestors().any(|a| {
+                a.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.eq_ignore_ascii_case("03_Approved"))
+                    .unwrap_or(false)
+            }) {
+                approved_count += 1;
+            }
+
+            if let Some(modified) = meta.and_then(|m| m.modified().ok()) {
+                let ext = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                let dt: DateTime<Local> = modified.into();
+                let rel = p
+                    .strip_prefix(root)
+                    .map(|r| r.to_string_lossy().to_string())
+                    .unwrap_or_else(|_| fname.clone());
+                recent_candidates.push((
+                    modified,
+                    ClientRecentFile {
+                        filename: fname,
+                        filepath: p.to_string_lossy().to_string(),
+                        relative_path: rel,
+                        is_image: IMG_EXTS.contains(&ext.as_str()),
+                        extension: ext,
+                        size_human: format_bytes(sz),
+                        modified_at: dt.format("%Y-%m-%d %H:%M").to_string(),
+                    },
+                ));
+            }
+        }
+    }
+
+    recent_candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    let recent_files = recent_candidates
+        .into_iter()
+        .take(12)
+        .map(|(_, f)| f)
+        .collect();
+
+    // Inspect _Brand_Assets for Brand Identity Card
+    let brand_root = root.join("_Brand_Assets");
+    let mut logos = Vec::new();
+    let mut fonts = Vec::new();
+    let mut color_set = BTreeSet::new();
+    let mut guidelines = Vec::new();
+    let mut mockups = Vec::new();
+
+    if brand_root.exists() {
+        let collect_files = |sub: &str, limit: usize| -> Vec<PathBuf> {
+            let dir = brand_root.join(sub);
+            if !dir.exists() {
+                return Vec::new();
+            }
+            WalkDir::new(dir)
+                .follow_links(false)
+                .into_iter()
+                .flatten()
+                .filter(|e| {
+                    e.file_type().is_file()
+                        && !e.file_name().to_string_lossy().starts_with('.')
+                        && !e.file_name().to_string_lossy().eq_ignore_ascii_case("thumbs.db")
+                })
+                .take(limit)
+                .map(|e| e.into_path())
+                .collect()
+        };
+
+        logos = collect_files("01_Logos", 12)
+            .into_iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
+
+        fonts = collect_files("02_Fonts", 24)
+            .into_iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+            .collect();
+
+        let hex_re = Regex::new(r"#[0-9A-Fa-f]{6}\b").unwrap();
+        for gp in collect_files("03_Colors_Guidelines", 20) {
+            guidelines.push(gp.to_string_lossy().to_string());
+            let ext = gp
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            if matches!(ext.as_str(), "txt" | "md" | "css" | "json" | "svg" | "yaml" | "yml" | "hex") {
+                if let Ok(content) = fs::read_to_string(&gp) {
+                    for cap in hex_re.find_iter(&content).take(16) {
+                        color_set.insert(cap.as_str().to_uppercase());
+                    }
+                }
+            }
+        }
+
+        mockups = collect_files("04_Mockups_References", 12)
+            .into_iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
+    }
+
+    ClientDetails {
+        client: client.clone(),
+        years_months,
+        total_files,
+        total_size_bytes,
+        total_size_human: format_bytes(total_size_bytes),
+        pending_reviews_count,
+        approved_count,
+        recent_files,
+        brand: BrandIdentityCard {
+            brand_root: brand_root.to_string_lossy().to_string(),
+            exists: brand_root.exists(),
+            logos,
+            fonts,
+            colors: color_set.into_iter().collect(),
+            guidelines,
+            mockups,
+        },
+    }
 }
 
 pub fn delete_path_safe(path: &str, permanent: bool) -> Result<(), String> {

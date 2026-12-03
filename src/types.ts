@@ -3,6 +3,7 @@ export type ViewKey =
   | "clients"
   | "organizer"
   | "reviews"
+  | "workspace"
   | "favorites"
   | "recents"
   | "cleaner"
@@ -12,6 +13,8 @@ export type ViewKey =
 export type ThemeMode = "dark" | "light" | "system";
 export type AccentColor = "indigo" | "blue" | "emerald" | "violet" | "rose" | "amber";
 export type UiScale = "compact" | "normal" | "comfortable";
+export type AppLanguage = "ar" | "en";
+export type BackupSchedule = "off" | "daily" | "weekly";
 
 export interface ClientRecord {
   id: string;
@@ -55,6 +58,12 @@ export interface PublicSettings {
   has_github_token: boolean;
   github_token_masked: string;
   last_update_check: string;
+  language: AppLanguage;
+  onboarding_completed: boolean;
+  backup_schedule: BackupSchedule;
+  backup_external_dir: string;
+  last_scheduled_backup: string;
+  last_seen_version: string;
   data_dir: string;
   app_version: string;
 }
@@ -74,6 +83,11 @@ export interface SettingsPatch {
   update_repo?: string;
   github_token?: string;
   clear_github_token?: boolean;
+  language?: AppLanguage;
+  onboarding_completed?: boolean;
+  backup_schedule?: BackupSchedule;
+  backup_external_dir?: string;
+  last_seen_version?: string;
 }
 
 export interface DataStats {
@@ -147,6 +161,124 @@ export interface ReviewDesignItem {
   custom_tag: string | null;
   display_tag: string;
   display_tag_color: string;
+  review_status: "pending" | "revision" | "rejected" | string;
+  review_note: string;
+  version_number: number;
+  review_history: string[];
+}
+
+export interface ReviewMeta {
+  status: string;
+  note: string;
+  version: number;
+  history: string[];
+  updated_at: string;
+}
+
+export interface ClientYearMonth {
+  year: string;
+  months: string[];
+}
+
+export interface ClientRecentFile {
+  filename: string;
+  filepath: string;
+  relative_path: string;
+  extension: string;
+  size_human: string;
+  modified_at: string;
+  is_image: boolean;
+}
+
+export interface BrandIdentityCard {
+  brand_root: string;
+  exists: boolean;
+  logos: string[];
+  fonts: string[];
+  colors: string[];
+  guidelines: string[];
+  mockups: string[];
+}
+
+export interface ClientDetails {
+  client: ClientRecord;
+  years_months: ClientYearMonth[];
+  total_files: number;
+  total_size_bytes: number;
+  total_size_human: string;
+  pending_reviews_count: number;
+  approved_count: number;
+  recent_files: ClientRecentFile[];
+  brand: BrandIdentityCard;
+}
+
+export interface DeliveryZipResult {
+  zip_path: string;
+  files_count: number;
+  size_bytes: number;
+  size_human: string;
+}
+
+export interface SocialExportResult {
+  output_dir: string;
+  generated_files: string[];
+}
+
+export interface DuplicateGroup {
+  sha256: string;
+  size_bytes: number;
+  size_human: string;
+  file_ids: string[];
+  file_paths: string[];
+  filenames: string[];
+}
+
+export interface AiCostEstimate {
+  total_files: number;
+  files_to_analyze: number;
+  batch_count: number;
+  model: string;
+  estimated_input_tokens: number;
+  estimated_output_tokens: number;
+  estimated_cost_usd: number;
+}
+
+export interface OrganizerRule {
+  id: string;
+  pattern: string;
+  match_type: "contains" | "ext" | "regex";
+  target_category: string;
+  enabled: boolean;
+  label: string;
+}
+
+export interface TaskRecord {
+  id: string;
+  client_id: string;
+  client_name: string;
+  title: string;
+  due_date: string;
+  status: "todo" | "in_progress" | "done";
+  priority: "low" | "medium" | "high";
+  notes: string;
+  created_at: string;
+}
+
+export interface TimeEntryRecord {
+  id: string;
+  client_id: string;
+  client_name: string;
+  project: string;
+  started_at: string;
+  ended_at: string;
+  duration_seconds: number;
+  notes: string;
+}
+
+export interface NewReviewFileEvent {
+  filepath: string;
+  filename: string;
+  client_name: string;
 }
 
 export interface DashboardSummary {
@@ -325,8 +457,14 @@ export interface ApproveBatchResult {
   errors: string[];
 }
 
+export interface ToastAction {
+  label: string;
+  onClick: () => void;
+}
+
 export interface ToastMessage {
   id: string;
   message: string;
   level: "info" | "success" | "warning" | "error";
+  action?: ToastAction;
 }

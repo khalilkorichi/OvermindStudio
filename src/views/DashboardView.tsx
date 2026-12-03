@@ -14,40 +14,58 @@ import {
   Clock,
 } from "lucide-react";
 import { api, formatBytes } from "../api";
-import type { DashboardSummary, ViewKey } from "../types";
+import type { DashboardSummary, ToastAction, ViewKey } from "../types";
 import { ThumbImage } from "../components/ThumbImage";
 
 export const DashboardView: React.FC<{
   onNavigate: (view: ViewKey) => void;
   onOpenRenamer: () => void;
-  onNotify: (msg: string, level?: "info" | "success" | "warning" | "error") => void;
+  onNotify: (
+    msg: string,
+    level?: "info" | "success" | "warning" | "error",
+    action?: ToastAction
+  ) => void;
 }> = ({ onNavigate, onOpenRenamer, onNotify }) => {
   const [data, setData] = useState<DashboardSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [approvingPath, setApprovingPath] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    try {
-      const res = await api.getDashboardSummary();
-      setData(res);
-    } catch (e) {
-      onNotify(`فشل تحميل لوحة التحكم: ${e}`, "error");
-    } finally {
-      setLoading(false);
-    }
-  }, [onNotify]);
+  const load = useCallback(
+    async (force = false) => {
+      setLoading(true);
+      try {
+        const res = await api.getDashboardSummary(force);
+        setData(res);
+      } catch (e) {
+        onNotify(`فشل تحميل لوحة التحكم: ${e}`, "error");
+      } finally {
+        setLoading(false);
+      }
+    },
+    [onNotify]
+  );
 
   useEffect(() => {
-    load();
+    load(false);
   }, [load]);
 
   const handleQuickApprove = async (filepath: string, filename: string) => {
     setApprovingPath(filepath);
     try {
-      await api.approveReviewFile(filepath);
-      onNotify(`تم اعتماد ونقل "${filename}" إلى 03_Approved`, "success");
-      await load();
+      const approvedPath = await api.approveReviewFile(filepath);
+      onNotify(`تم اعتماد ونقل "${filename}" إلى 03_Approved`, "success", {
+        label: "تراجع",
+        onClick: () => {
+          api
+            .undoApproveReviewFile(approvedPath, filepath)
+            .then(() => {
+              onNotify(`تم التراجع واستعادة "${filename}" إلى المراجعة`, "info");
+              load(true);
+            })
+            .catch((e) => onNotify(`تعذر التراجع: ${e}`, "error"));
+        },
+      });
+      await load(true);
     } catch (e) {
       onNotify(`فشل الاعتماد: ${e}`, "error");
     } finally {
@@ -96,7 +114,7 @@ export const DashboardView: React.FC<{
             نظرة فورية على عملائك، التصاميم الجاهزة للاعتماد، ومساحة العمل
           </p>
         </div>
-        <button onClick={load} disabled={loading} className="btn-secondary">
+        <button onClick={() => load(true)} disabled={loading} className="btn-secondary">
           <RefreshCw className={`w-4 h-4 ${loading ? "animate-spin" : ""}`} />
           تحديث البيانات
         </button>
@@ -114,7 +132,11 @@ export const DashboardView: React.FC<{
             >
               <div>
                 <div className="text-xs text-[var(--text-muted)] font-medium">{k.label}</div>
-                <div className="text-2xl font-bold mt-1.5">{loading && !data ? "…" : k.value}</div>
+                {loading && !data ? (
+                  <div className="skeleton h-7 w-16 mt-2" />
+                ) : (
+                  <div className="text-2xl font-bold mt-1.5">{k.value}</div>
+                )}
               </div>
               <div
                 className={`w-12 h-12 rounded-xl bg-gradient-to-br ${k.accent} text-white flex items-center justify-center shadow-lg group-hover:scale-105 transition-transform`}

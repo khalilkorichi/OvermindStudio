@@ -23,7 +23,9 @@ import { listen } from "@tauri-apps/api/event";
 import { api, formatBytes } from "../api";
 import type {
   AccentColor,
+  AppLanguage,
   BackupManifest,
+  BackupSchedule,
   DataStats,
   PublicSettings,
   ThemeMode,
@@ -32,6 +34,7 @@ import type {
   UpdateProgressPayload,
 } from "../types";
 import { Modal } from "../components/Modal";
+import { MarkdownView } from "../components/MarkdownView";
 
 type SettingsTab = "general" | "ai" | "backups" | "updates";
 
@@ -367,7 +370,7 @@ export const SettingsView: React.FC<{
               <label className="block text-xs font-semibold text-[var(--text-muted)] mb-2">
                 حجم الخط وكثافة العرض
               </label>
-              <div className="grid grid-cols-3 gap-2">
+                <div className="grid grid-cols-3 gap-2">
                 {(
                   [
                     { k: "compact", label: "مدمج (Compact)" },
@@ -385,6 +388,37 @@ export const SettingsView: React.FC<{
                     }`}
                   >
                     {s.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-[var(--text-muted)] mb-2">
+                لغة الواجهة (Language)
+              </label>
+              <div className="grid grid-cols-2 gap-2">
+                {(
+                  [
+                    { k: "ar", label: "العربية (RTL)" },
+                    { k: "en", label: "English (LTR)" },
+                  ] as const
+                ).map((l) => (
+                  <button
+                    key={l.k}
+                    onClick={() =>
+                      patchSettings(
+                        { language: l.k as AppLanguage },
+                        l.k === "en" ? "Language switched to English" : "تم التبديل إلى العربية"
+                      )
+                    }
+                    className={`py-2 px-3 rounded-xl border text-xs font-semibold cursor-pointer ${
+                      (settings.language || "ar") === l.k
+                        ? "border-[var(--accent-1)] bg-[var(--accent-ring)]"
+                        : "border-[var(--border-subtle)]"
+                    }`}
+                  >
+                    {l.label}
                   </button>
                 ))}
               </div>
@@ -652,6 +686,72 @@ export const SettingsView: React.FC<{
             </div>
           </div>
 
+          {/* Scheduled Backup & External Disk Mirror */}
+          <div className="card p-5 space-y-4">
+            <h3 className="font-bold text-sm flex items-center gap-2">
+              <DatabaseBackup className="w-4 h-4 text-[var(--accent-1)]" />
+              النسخ الاحتياطي المجدول والنسخ إلى قرص خارجي
+            </h3>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+              <div>
+                <label className="block font-semibold mb-1.5">جدول النسخ التلقائي</label>
+                <div className="grid grid-cols-3 gap-2">
+                  {(
+                    [
+                      { k: "off", label: "معطّل" },
+                      { k: "daily", label: "يومياً" },
+                      { k: "weekly", label: "أسبوعياً" },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.k}
+                      onClick={() =>
+                        patchSettings(
+                          { backup_schedule: opt.k as BackupSchedule },
+                          "تم تحديث جدول النسخ الاحتياطي"
+                        )
+                      }
+                      className={`py-2 rounded-xl border font-semibold cursor-pointer ${
+                        (settings.backup_schedule || "off") === opt.k
+                          ? "border-[var(--accent-1)] bg-[var(--accent-ring)]"
+                          : "border-[var(--border-subtle)]"
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div>
+                <label className="block font-semibold mb-1.5">
+                  مجلد النسخ الإضافي على قرص آخر (اختياري)
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    value={settings.backup_external_dir || ""}
+                    onChange={(e) => patchSettings({ backup_external_dir: e.target.value })}
+                    className="input-field flex-1"
+                    dir="ltr"
+                    placeholder="E:\Overmind_Backups"
+                  />
+                  <button
+                    onClick={async () => {
+                      const p = await api.pickFolder("اختر مجلداً على قرص آخر للنسخ الاحتياطي");
+                      if (p)
+                        patchSettings(
+                          { backup_external_dir: p },
+                          "تم حفظ مسار النسخ الاحتياطي الإضافي"
+                        );
+                    }}
+                    className="btn-secondary"
+                  >
+                    استعراض
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
           {/* Backups List */}
           <div className="card p-5 space-y-3">
             <div className="flex items-center justify-between">
@@ -804,9 +904,9 @@ export const SettingsView: React.FC<{
                 </div>
               </div>
               {latestUpdate.release_notes && (
-                <pre className="elevated rounded-xl p-4 text-xs whitespace-pre-wrap leading-relaxed font-sans max-h-56 overflow-y-auto">
-                  {latestUpdate.release_notes}
-                </pre>
+                <div className="elevated rounded-xl p-4 max-h-56 overflow-y-auto">
+                  <MarkdownView content={latestUpdate.release_notes} />
+                </div>
               )}
             </div>
           )}

@@ -1,11 +1,11 @@
-use chrono::Utc;
+use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 use super::media::format_bytes;
-use super::store::AppStore;
+use super::store::{AppStore, SettingsPatch};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupManifest {
@@ -80,7 +80,64 @@ pub fn create_backup(store: &AppStore, reason: &str) -> Result<BackupManifest, S
     // Keep at most 20 recent backups to prevent disk bloat
     prune_old_backups(store, 20);
 
+    // Optional mirror copy to external disk / secondary folder if configured
+    let (_, external_dir, _) = store.get_backup_schedule_config();
+    if !external_dir.trim().is_empty() {
+        let ext_root = Path::new(&external_dir);
+        if ext_root.exists() || fs::create_dir_all(ext_root).is_ok() {
+            let ext_dest = ext_root.join(&id);
+            let _ = copy_dir_recursive(&dest, &ext_dest);
+        }
+    }
+
     Ok(manifest)
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)?.flatten() {
+        let p = entry.path();
+        let target = dst.join(entry.file_name());
+        if p.is_dir() {
+            copy_dir_recursive(&p, &target)?;
+        } else if p.is_file() {
+            fs::copy(&p, &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Runs a scheduled backup if `backup_schedule` is `"daily"` or `"weekly"` and enough time has elapsed.
+pub fn run_scheduled_backup_if_due(store: &AppStore) {
+    let (schedule, _, last_ts) = store.get_backup_schedule_config();
+    let required_gap = match schedule.as_str() {
+        "daily" => Duration::hours(24),
+        "weekly" => Duration::days(7),
+        _ => return,
+    };
+
+    let now = Utc::now();
+    let is_due = if last_ts.trim().is_empty() {
+        true
+    } else if let Ok(prev) = DateTime::parse_from_rfc3339(&last_ts) {
+        now.signed_duration_since(prev.with_timezone(&Utc)) >= required_gap
+    } else {
+        true
+    };
+
+    if is_due {
+        let label = if schedule == "daily" {
+            "نسخة احتياطية مجدولة (يومية)"
+        } else {
+            "نسخة احتياطية مجدولة (أسبوعية)"
+        };
+        if create_backup(store, label).is_ok() {
+            let _ = store.apply_settings_patch(SettingsPatch {
+                last_scheduled_backup: Some(now.to_rfc3339()),
+                ..Default::default()
+            });
+        }
+    }
 }
 
 fn prune_old_backups(store: &AppStore, keep: usize) {

@@ -28,6 +28,10 @@ pub struct ReviewDesignItem {
     pub custom_tag: Option<String>,
     pub display_tag: String,
     pub display_tag_color: String,
+    pub review_status: String, // "pending" | "revision" | "rejected"
+    pub review_note: String,
+    pub version_number: u32,
+    pub review_history: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -155,6 +159,16 @@ fn scan_client_reviews(client: &ClientRecord, store: &AppStore) -> Vec<ReviewDes
             Some(ct) => (ct.clone(), "#6366f1".to_string()),
             None => (auto_tag.clone(), auto_tag_color.clone()),
         };
+        let meta_rec = store.get_review_meta(&filepath);
+        let detected_ver = regex::Regex::new(r"(?i)[_\-\s]v(\d+)")
+            .ok()
+            .and_then(|re| re.captures(&filename))
+            .and_then(|c| c[1].parse::<u32>().ok())
+            .unwrap_or(1);
+        let (review_status, review_note, version_number, review_history) = match meta_rec {
+            Some(m) => (m.status, m.note, m.version.max(detected_ver), m.history),
+            None => ("pending".to_string(), String::new(), detected_ver, Vec::new()),
+        };
 
         let rel_folder = path
             .parent()
@@ -187,6 +201,10 @@ fn scan_client_reviews(client: &ClientRecord, store: &AppStore) -> Vec<ReviewDes
             custom_tag,
             display_tag,
             display_tag_color,
+            review_status,
+            review_note,
+            version_number,
+            review_history,
         });
     }
 
@@ -279,7 +297,31 @@ pub fn approve_design_file(store: &AppStore, filepath: &str) -> Result<String, S
 
     let dest_str = final_dest.to_string_lossy().to_string();
     let _ = store.transfer_design_tag(filepath, &dest_str);
+    let _ = store.transfer_review_meta(filepath, &dest_str);
     Ok(dest_str)
+}
+
+pub fn undo_approve_design_file(
+    store: &AppStore,
+    approved_path: &str,
+    original_path: &str,
+) -> Result<String, String> {
+    let src = PathBuf::from(approved_path);
+    if !src.exists() {
+        return Err("الملف المعتمد غير موجود للتراجع عنه".to_string());
+    }
+    let dst = non_colliding_path(Path::new(original_path));
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("تعذر استعادة المجلد الأصلي: {e}"))?;
+    }
+    if fs::rename(&src, &dst).is_err() {
+        fs::copy(&src, &dst).map_err(|e| format!("فشل التراجع عن الاعتماد: {e}"))?;
+        let _ = fs::remove_file(&src);
+    }
+    let dst_str = dst.to_string_lossy().to_string();
+    let _ = store.transfer_design_tag(approved_path, &dst_str);
+    let _ = store.transfer_review_meta(approved_path, &dst_str);
+    Ok(dst_str)
 }
 
 pub fn approve_batch(store: &AppStore, filepaths: &[String]) -> ApproveBatchResult {

@@ -3,6 +3,19 @@ import { FileImage, FileText } from "lucide-react";
 import { api } from "../api";
 
 const clientThumbMemo = new Map<string, string>();
+const SHELL_THUMB_EXTS = new Set([
+  "psd",
+  "psb",
+  "ai",
+  "eps",
+  "pdf",
+  "svg",
+  "mp4",
+  "mov",
+  "mkv",
+  "webm",
+  "avi",
+]);
 
 export const ThumbImage: React.FC<{
   filepath: string;
@@ -11,11 +24,16 @@ export const ThumbImage: React.FC<{
   sizeClass?: string;
   maxSize?: number;
 }> = ({ filepath, isImage, extension = "", sizeClass = "w-14 h-14", maxSize = 144 }) => {
-  const [src, setSrc] = useState<string | null>(() => clientThumbMemo.get(filepath) ?? null);
+  const canTryThumb = isImage || SHELL_THUMB_EXTS.has(extension.toLowerCase());
+  const cacheKey = `${filepath}@${maxSize}`;
+  const [src, setSrc] = useState<string | null>(() => clientThumbMemo.get(cacheKey) ?? null);
 
   useEffect(() => {
-    if (!isImage || !filepath) return;
-    const cached = clientThumbMemo.get(filepath);
+    if (!canTryThumb || !filepath) {
+      setSrc(null);
+      return;
+    }
+    const cached = clientThumbMemo.get(cacheKey);
     if (cached) {
       setSrc(cached);
       return;
@@ -25,19 +43,21 @@ export const ThumbImage: React.FC<{
       .getThumbnail(filepath, maxSize)
       .then((dataUrl) => {
         if (!cancelled) {
-          if (clientThumbMemo.size > 200) {
+          if (clientThumbMemo.size > 250) {
             const firstKey = clientThumbMemo.keys().next().value;
             if (firstKey) clientThumbMemo.delete(firstKey);
           }
-          clientThumbMemo.set(filepath, dataUrl);
+          clientThumbMemo.set(cacheKey, dataUrl);
           setSrc(dataUrl);
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!cancelled) setSrc(null);
+      });
     return () => {
       cancelled = true;
     };
-  }, [filepath, isImage, maxSize]);
+  }, [filepath, canTryThumb, maxSize, cacheKey]);
 
   if (src) {
     return (

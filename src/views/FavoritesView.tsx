@@ -13,6 +13,7 @@ export const FavoritesView: React.FC<{
   const [page, setPage] = useState(1);
   const [dragging, setDragging] = useState(false);
   const [delTarget, setDelTarget] = useState<FavoriteRecord | null>(null);
+  const [delConfirmName, setDelConfirmName] = useState("");
 
   const load = useCallback(async () => {
     try {
@@ -162,20 +163,43 @@ export const FavoritesView: React.FC<{
 
       <Pagination page={page} pageSize={pageSize} total={items.length} onChange={setPage} />
 
-      <Modal open={!!delTarget} title={`حذف: ${delTarget?.title ?? ""}`} onClose={() => setDelTarget(null)}>
-        <div className="space-y-2.5">
+      <Modal
+        open={!!delTarget}
+        title={`حذف: ${delTarget?.title ?? ""}`}
+        onClose={() => {
+          setDelTarget(null);
+          setDelConfirmName("");
+        }}
+      >
+        <div className="space-y-3">
           <button onClick={() => handleDelete("app")} className="btn-secondary w-full">
             إزالة من المفضلة فقط
           </button>
           <button
             onClick={() => handleDelete("recycle")}
-            className="btn-secondary w-full !border-amber-500/40 text-amber-400"
+            className="btn-secondary w-full !border-amber-500/40 text-amber-500"
           >
             نقل إلى سلة المحذوفات
           </button>
-          <button onClick={() => handleDelete("permanent")} className="btn-danger w-full">
-            حذف نهائي من القرص
-          </button>
+          <div className="pt-2 border-t border-[var(--border-subtle)] space-y-2">
+            <label className="block text-xs text-rose-500 font-semibold">
+              للحذف النهائي من القرص، اكتب اسم العنصر للتأكيد:{" "}
+              <code className="px-1.5 py-0.5 rounded elevated">{delTarget?.title}</code>
+            </label>
+            <input
+              value={delConfirmName}
+              onChange={(e) => setDelConfirmName(e.target.value)}
+              className="input-field w-full text-xs"
+              placeholder={delTarget?.title}
+            />
+            <button
+              disabled={delConfirmName.trim() !== (delTarget?.title ?? "").trim()}
+              onClick={() => handleDelete("permanent")}
+              className="btn-danger w-full"
+            >
+              حذف نهائي من القرص
+            </button>
+          </div>
         </div>
       </Modal>
     </div>

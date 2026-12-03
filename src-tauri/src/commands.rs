@@ -1,6 +1,8 @@
+use parking_lot::Mutex;
 use serde::Serialize;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, State};
 
 use crate::core::backup::{
@@ -12,22 +14,29 @@ use crate::core::chronological_renamer::{
 };
 use crate::core::client_manager::{
     auto_generate_code, create_brand_assets, create_month_structure, create_project_structure,
-    delete_path_safe, list_client_years_months, sanitize_windows_name, ClientYearMonth,
+    delete_path_safe, inspect_client_details, list_client_years_months, sanitize_windows_name,
+    ClientDetails, ClientYearMonth,
 };
-use crate::core::media::{open_in_windows_shell, reveal_in_explorer, ThumbnailCache};
+use crate::core::media::{
+    export_delivery_zip, generate_social_variants, open_in_windows_shell, reveal_in_explorer,
+    DeliveryZipResult, SocialExportResult, ThumbnailCache,
+};
 use crate::core::organizer::{
-    analyze_plan_with_gemini, build_heuristic_plan, delete_verified_empty_folders,
-    execute_migration_plan_with_undo, get_latest_undo_session_for_root, post_migration_action,
-    scan_leftover_empty_folders, scan_organizer_directory, test_gemini_connection,
-    undo_migration_session, LeftoverCleanupResult, LeftoverFolderCandidate,
-    MigrationExecutionResult, MigrationPlan, ScannedClientFolder, UndoExecutionResult,
-    UndoSessionSummary, AVAILABLE_GEMINI_MODELS,
+    analyze_plan_with_gemini, build_heuristic_plan_with_rules, delete_verified_empty_folders,
+    detect_duplicate_files, estimate_ai_plan_cost, execute_migration_plan_with_undo,
+    get_latest_undo_session_for_root, post_migration_action, scan_leftover_empty_folders,
+    scan_organizer_directory, test_gemini_connection, undo_migration_session, AiCostEstimate,
+    DuplicateGroup, LeftoverCleanupResult, LeftoverFolderCandidate, MigrationExecutionResult,
+    MigrationPlan, PlannedFileMove, ScannedClientFolder, UndoExecutionResult, UndoSessionSummary,
+    AVAILABLE_GEMINI_MODELS,
 };
 use crate::core::review_pipeline::{
-    approve_batch, approve_design_file, scan_all_reviews, ApproveBatchResult, ReviewDesignItem,
+    approve_batch, approve_design_file, scan_all_reviews, undo_approve_design_file,
+    ApproveBatchResult, ReviewDesignItem,
 };
 use crate::core::store::{
-    AppStore, ClientRecord, DataStats, FavoriteRecord, PublicSettings, RecentRecord, SettingsPatch,
+    AppStore, ClientRecord, DataStats, FavoriteRecord, OrganizerRule, PublicSettings, RecentRecord,
+    ReviewMeta, SettingsPatch, TaskRecord, TimeEntryRecord,
 };
 use crate::core::temp_cleaner::{
     clean_temp_folder, scan_all_temp_folders, CleanResult, TempFolderItem,
@@ -40,13 +49,21 @@ use crate::core::updater::{
     check_for_updates, download_and_prepare_update, take_last_update_status as consume_update_status,
     UpdateCheckResult, UpdateResultRecord,
 };
+use crate::core::watcher::WorkspaceWatcher;
+
+pub struct DashboardCacheEntry {
+    pub summary: DashboardSummary,
+    pub updated_at: Instant,
+}
 
 pub struct AppState {
     pub store: Arc<AppStore>,
     pub thumbs: Arc<ThumbnailCache>,
+    pub watcher: Arc<WorkspaceWatcher>,
+    pub dashboard_cache: Arc<Mutex<Option<DashboardCacheEntry>>>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct DashboardSummary {
     pub clients_count: usize,
     pub pending_reviews_count: usize,
@@ -60,8 +77,24 @@ pub struct DashboardSummary {
 // ─── Dashboard ─────────────────────────────────────────────────────────────
 
 #[tauri::command]
-pub async fn get_dashboard_summary(state: State<'_, AppState>) -> Result<DashboardSummary, String> {
+pub async fn get_dashboard_summary(
+    state: State<'_, AppState>,
+    force_refresh: Option<bool>,
+) -> Result<DashboardSummary, String> {
+    let force = force_refresh.unwrap_or(false);
+    if !force && !state.watcher.is_dirty() {
+        let guard = state.dashboard_cache.lock();
+        if let Some(entry) = guard.as_ref() {
+            if entry.updated_at.elapsed() < Duration::from_secs(60) {
+                return Ok(entry.summary.clone());
+            }
+        }
+    }
+
     let store = state.store.clone();
+    let watcher = state.watcher.clone();
+    let cache = state.dashboard_cache.clone();
+
     tokio::task::spawn_blocking(move || {
         let clients = store.list_clients();
         let favorites = store.list_favorites();
@@ -70,7 +103,7 @@ pub async fn get_dashboard_summary(state: State<'_, AppState>) -> Result<Dashboa
         let temps = scan_all_temp_folders(&store);
         let temp_total_bytes: u64 = temps.iter().map(|t| t.size_bytes).sum();
 
-        DashboardSummary {
+        let summary = DashboardSummary {
             clients_count: clients.len(),
             pending_reviews_count: reviews.len(),
             favorites_count: favorites.len(),
@@ -78,7 +111,13 @@ pub async fn get_dashboard_summary(state: State<'_, AppState>) -> Result<Dashboa
             temp_folders_count: temps.len(),
             pending_reviews: reviews.into_iter().take(6).collect(),
             recents: recents.into_iter().take(8).collect(),
-        }
+        };
+        *cache.lock() = Some(DashboardCacheEntry {
+            summary: summary.clone(),
+            updated_at: Instant::now(),
+        });
+        watcher.clear_dirty();
+        summary
     })
     .await
     .map_err(|e| format!("Task join error: {e}"))
@@ -116,9 +155,14 @@ pub fn create_client(
     } else {
         code
     };
-    state
+    let res = state
         .store
-        .add_client(safe_name, final_code, root_str, logo_path)
+        .add_client(safe_name, final_code, root_str, logo_path);
+    if res.is_ok() {
+        state.watcher.sync_client_roots(&state.store);
+        state.watcher.mark_dirty();
+    }
+    res
 }
 
 #[tauri::command]
@@ -136,9 +180,14 @@ pub fn register_existing_client_folder(
         .unwrap_or("Client")
         .to_string();
     let code = auto_generate_code(&name);
-    state
+    let res = state
         .store
-        .add_client(name, code, folder_path, String::new())
+        .add_client(name, code, folder_path, String::new());
+    if res.is_ok() {
+        state.watcher.sync_client_roots(&state.store);
+        state.watcher.mark_dirty();
+    }
+    res
 }
 
 #[tauri::command]
@@ -152,6 +201,8 @@ pub fn delete_client(
         if delete_from_disk {
             delete_path_safe(&client.root_path, permanent)?;
         }
+        state.watcher.sync_client_roots(&state.store);
+        state.watcher.mark_dirty();
     }
     Ok(())
 }
@@ -445,8 +496,44 @@ pub async fn scan_organizer_path(
 }
 
 #[tauri::command]
-pub fn build_organizer_plan(client: ScannedClientFolder, global_mode: String) -> MigrationPlan {
-    build_heuristic_plan(&client, &global_mode)
+pub fn build_organizer_plan(
+    state: State<'_, AppState>,
+    client: ScannedClientFolder,
+    global_mode: String,
+) -> MigrationPlan {
+    let rules = state.store.list_custom_rules();
+    build_heuristic_plan_with_rules(&client, &global_mode, &rules)
+}
+
+#[tauri::command]
+pub async fn detect_organizer_duplicates(
+    items: Vec<PlannedFileMove>,
+) -> Result<Vec<DuplicateGroup>, String> {
+    tokio::task::spawn_blocking(move || detect_duplicate_files(&items))
+        .await
+        .map_err(|e| format!("Duplicate scan error: {e}"))
+}
+
+#[tauri::command]
+pub fn estimate_organizer_ai_cost(
+    state: State<'_, AppState>,
+    plan: MigrationPlan,
+) -> AiCostEstimate {
+    let (_, model) = state.store.get_gemini_credentials();
+    estimate_ai_plan_cost(&plan, &model)
+}
+
+#[tauri::command]
+pub fn list_organizer_rules(state: State<'_, AppState>) -> Vec<OrganizerRule> {
+    state.store.list_custom_rules()
+}
+
+#[tauri::command]
+pub fn save_organizer_rules(
+    state: State<'_, AppState>,
+    rules: Vec<OrganizerRule>,
+) -> Result<Vec<OrganizerRule>, String> {
+    state.store.save_custom_rules(rules)
 }
 
 #[tauri::command]
@@ -671,4 +758,106 @@ pub async fn get_thumbnail(
     tokio::task::spawn_blocking(move || thumbs.get_or_generate(&filepath, size))
         .await
         .map_err(|e| format!("Thumb error: {e}"))?
+}
+
+// ─── Client Details, Review Notes/Undo, Delivery ZIP, Social Variants ──────
+
+#[tauri::command]
+pub async fn get_client_details(
+    state: State<'_, AppState>,
+    client_id: String,
+) -> Result<ClientDetails, String> {
+    let client = state
+        .store
+        .list_clients()
+        .into_iter()
+        .find(|c| c.id == client_id)
+        .ok_or_else(|| "العميل غير موجود".to_string())?;
+    tokio::task::spawn_blocking(move || inspect_client_details(&client))
+        .await
+        .map_err(|e| format!("Details error: {e}"))
+}
+
+#[tauri::command]
+pub fn update_review_status(
+    state: State<'_, AppState>,
+    filepath: String,
+    status: String,
+    note: String,
+) -> Result<ReviewMeta, String> {
+    state.watcher.mark_dirty();
+    state.store.set_review_meta(&filepath, status, note)
+}
+
+#[tauri::command]
+pub async fn undo_approve_review_file(
+    state: State<'_, AppState>,
+    approved_path: String,
+    original_path: String,
+) -> Result<String, String> {
+    let store = state.store.clone();
+    state.watcher.mark_dirty();
+    tokio::task::spawn_blocking(move || undo_approve_design_file(&store, &approved_path, &original_path))
+        .await
+        .map_err(|e| format!("Undo approve error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn export_client_delivery_zip(
+    client_root: String,
+    client_code: String,
+    client_name: String,
+    output_dir: Option<String>,
+) -> Result<DeliveryZipResult, String> {
+    tokio::task::spawn_blocking(move || {
+        export_delivery_zip(&client_root, &client_code, &client_name, output_dir.as_deref())
+    })
+    .await
+    .map_err(|e| format!("ZIP export error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn export_social_variants(
+    filepath: String,
+    ratios: Vec<String>,
+    add_watermark: bool,
+) -> Result<SocialExportResult, String> {
+    tokio::task::spawn_blocking(move || generate_social_variants(&filepath, &ratios, add_watermark))
+        .await
+        .map_err(|e| format!("Social export error: {e}"))?
+}
+
+// ─── Tasks & Time Tracker ──────────────────────────────────────────────────
+
+#[tauri::command]
+pub fn list_tasks(state: State<'_, AppState>) -> Vec<TaskRecord> {
+    state.store.list_tasks()
+}
+
+#[tauri::command]
+pub fn upsert_task(state: State<'_, AppState>, task: TaskRecord) -> Result<TaskRecord, String> {
+    state.store.upsert_task(task)
+}
+
+#[tauri::command]
+pub fn delete_task(state: State<'_, AppState>, task_id: String) -> Result<(), String> {
+    state.store.delete_task(&task_id)
+}
+
+#[tauri::command]
+pub fn list_time_entries(state: State<'_, AppState>) -> Vec<TimeEntryRecord> {
+    state.store.list_time_entries()
+}
+
+#[tauri::command]
+pub fn add_time_entry(
+    state: State<'_, AppState>,
+    entry: TimeEntryRecord,
+) -> Result<TimeEntryRecord, String> {
+    state.store.add_time_entry(entry)
+}
+
+#[tauri::command]
+pub fn delete_time_entry(state: State<'_, AppState>, entry_id: String) -> Result<(), String> {
+    state.store.delete_time_entry(&entry_id)
 }
