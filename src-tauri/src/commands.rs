@@ -204,6 +204,19 @@ pub fn get_client_years_months(client_root: String) -> Vec<ClientYearMonth> {
     list_client_years_months(&client_root)
 }
 
+#[tauri::command]
+pub fn open_client_folder(
+    state: State<'_, AppState>,
+    client_id: String,
+    client_name: String,
+    client_root: String,
+) -> Result<(), String> {
+    open_in_windows_shell(&client_root)?;
+    state.store.touch_client(&client_id);
+    let _ = state.store.add_recent("client", &client_name, &client_root);
+    Ok(())
+}
+
 // ─── Favorites & Recents ───────────────────────────────────────────────────
 
 #[tauri::command]

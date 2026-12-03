@@ -71,6 +71,8 @@ export const api = {
   }) => invoke<string>("create_client_project", args),
   ensureClientBrandAssets: (clientId: string, clientRoot: string) =>
     invoke<string>("ensure_client_brand_assets", { clientId, clientRoot }),
+  openClientFolder: (clientId: string, clientName: string, clientRoot: string) =>
+    invoke<void>("open_client_folder", { clientId, clientName, clientRoot }),
 
   // Favorites & Recents
   listFavorites: () => invoke<FavoriteRecord[]>("list_favorites"),

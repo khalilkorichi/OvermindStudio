@@ -45,6 +45,7 @@ pub fn run() {
             commands::create_client_project,
             commands::ensure_client_brand_assets,
             commands::get_client_years_months,
+            commands::open_client_folder,
             commands::list_favorites,
             commands::add_favorite_path,
             commands::delete_favorite,
