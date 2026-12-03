@@ -6,9 +6,12 @@ export type ViewKey =
   | "favorites"
   | "recents"
   | "cleaner"
-  | "templates";
+  | "templates"
+  | "settings";
 
 export type ThemeMode = "dark" | "light" | "system";
+export type AccentColor = "indigo" | "blue" | "emerald" | "violet" | "rose" | "amber";
+export type UiScale = "compact" | "normal" | "comfortable";
 
 export interface ClientRecord {
   id: string;
@@ -43,6 +46,78 @@ export interface PublicSettings {
   gemini_api_key_masked: string;
   gemini_model: string;
   theme: ThemeMode;
+  accent_color: AccentColor;
+  ui_scale: UiScale;
+  safe_delete_default: boolean;
+  auto_check_updates: boolean;
+  auto_backup_before_update: boolean;
+  update_repo: string;
+  has_github_token: boolean;
+  github_token_masked: string;
+  last_update_check: string;
+  data_dir: string;
+  app_version: string;
+}
+
+export interface SettingsPatch {
+  master_clients_path?: string;
+  default_template_path?: string;
+  gemini_api_key?: string;
+  clear_gemini_api_key?: boolean;
+  gemini_model?: string;
+  theme?: ThemeMode;
+  accent_color?: AccentColor;
+  ui_scale?: UiScale;
+  safe_delete_default?: boolean;
+  auto_check_updates?: boolean;
+  auto_backup_before_update?: boolean;
+  update_repo?: string;
+  github_token?: string;
+  clear_github_token?: boolean;
+}
+
+export interface DataStats {
+  clients_count: number;
+  favorites_count: number;
+  recents_count: number;
+  tags_count: number;
+  data_dir: string;
+  db_size_bytes: number;
+}
+
+export interface BackupManifest {
+  id: string;
+  created_at: string;
+  app_version: string;
+  reason: string;
+  templates_count: number;
+  size_bytes: number;
+  size_human: string;
+  path: string;
+}
+
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  release_name: string;
+  release_notes: string;
+  published_at: string;
+  download_url: string;
+  asset_name: string;
+  asset_size_bytes: number;
+  asset_size_human: string;
+  expected_sha256: string | null;
+  html_url: string;
+  source_type: "github" | "local";
+}
+
+export interface UpdateProgressPayload {
+  stage: "backing_up" | "downloading" | "verifying" | "installing" | string;
+  percent: number;
+  downloaded_bytes: number;
+  total_bytes: number;
+  message: string;
 }
 
 export interface ReviewDesignItem {

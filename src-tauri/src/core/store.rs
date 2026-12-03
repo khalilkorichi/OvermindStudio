@@ -54,6 +54,22 @@ pub struct AppSettings {
     pub gemini_model: String,
     #[serde(default = "default_theme")]
     pub theme: String, // "dark" | "light" | "system"
+    #[serde(default = "default_accent")]
+    pub accent_color: String, // "indigo" | "blue" | "emerald" | "violet" | "rose" | "amber"
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: String, // "compact" | "normal" | "comfortable"
+    #[serde(default = "default_true")]
+    pub safe_delete_default: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default = "default_true")]
+    pub auto_backup_before_update: bool,
+    #[serde(default)]
+    pub update_repo: String, // "owner/repo" on GitHub or local release folder path
+    #[serde(default)]
+    pub github_token_encrypted: String,
+    #[serde(default)]
+    pub last_update_check: String,
 }
 
 fn default_gemini_model() -> String {
@@ -64,6 +80,18 @@ fn default_theme() -> String {
     "dark".to_string()
 }
 
+fn default_accent() -> String {
+    "indigo".to_string()
+}
+
+fn default_ui_scale() -> String {
+    "normal".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -72,6 +100,14 @@ impl Default for AppSettings {
             gemini_api_key_encrypted: String::new(),
             gemini_model: default_gemini_model(),
             theme: default_theme(),
+            accent_color: default_accent(),
+            ui_scale: default_ui_scale(),
+            safe_delete_default: true,
+            auto_check_updates: true,
+            auto_backup_before_update: true,
+            update_repo: String::new(),
+            github_token_encrypted: String::new(),
+            last_update_check: String::new(),
         }
     }
 }
@@ -84,6 +120,46 @@ pub struct PublicSettings {
     pub gemini_api_key_masked: String,
     pub gemini_model: String,
     pub theme: String,
+    pub accent_color: String,
+    pub ui_scale: String,
+    pub safe_delete_default: bool,
+    pub auto_check_updates: bool,
+    pub auto_backup_before_update: bool,
+    pub update_repo: String,
+    pub has_github_token: bool,
+    pub github_token_masked: String,
+    pub last_update_check: String,
+    pub data_dir: String,
+    pub app_version: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct SettingsPatch {
+    pub master_clients_path: Option<String>,
+    pub default_template_path: Option<String>,
+    pub gemini_api_key: Option<String>,
+    pub clear_gemini_api_key: Option<bool>,
+    pub gemini_model: Option<String>,
+    pub theme: Option<String>,
+    pub accent_color: Option<String>,
+    pub ui_scale: Option<String>,
+    pub safe_delete_default: Option<bool>,
+    pub auto_check_updates: Option<bool>,
+    pub auto_backup_before_update: Option<bool>,
+    pub update_repo: Option<String>,
+    pub github_token: Option<String>,
+    pub clear_github_token: Option<bool>,
+    pub last_update_check: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DataStats {
+    pub clients_count: usize,
+    pub favorites_count: usize,
+    pub recents_count: usize,
+    pub tags_count: usize,
+    pub data_dir: String,
+    pub db_size_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -101,8 +177,10 @@ pub struct AppData {
 }
 
 pub struct AppStore {
+    base_dir: PathBuf,
     data_path: PathBuf,
     templates_dir: PathBuf,
+    backups_dir: PathBuf,
     data: RwLock<AppData>,
 }
 
@@ -117,6 +195,16 @@ pub fn clean_windows_path(path: &str) -> String {
         return trimmed.to_string();
     }
     trimmed.replace('/', "\\").trim_end_matches('\\').to_string()
+}
+
+fn mask_secret(plain: &str) -> String {
+    if plain.len() > 8 {
+        format!("{}••••••{}", &plain[..4], &plain[plain.len() - 4..])
+    } else if !plain.is_empty() {
+        "••••••••".to_string()
+    } else {
+        String::new()
+    }
 }
 
 fn replace_path_prefix(path: &str, old_root: &str, new_root: &str) -> Option<String> {
@@ -151,6 +239,10 @@ impl AppStore {
         fs::create_dir_all(&templates_dir)
             .map_err(|e| format!("Failed to create templates directory: {e}"))?;
 
+        let backups_dir = base_dir.join("backups");
+        fs::create_dir_all(&backups_dir)
+            .map_err(|e| format!("Failed to create backups directory: {e}"))?;
+
         let data_path = base_dir.join("app_data.json");
 
         let data = if data_path.exists() {
@@ -163,14 +255,50 @@ impl AppStore {
         };
 
         Ok(Self {
+            base_dir,
             data_path,
             templates_dir,
+            backups_dir,
             data: RwLock::new(data),
         })
     }
 
+    pub fn base_dir(&self) -> &Path {
+        &self.base_dir
+    }
+
+    pub fn data_path(&self) -> &Path {
+        &self.data_path
+    }
+
     pub fn templates_dir(&self) -> &Path {
         &self.templates_dir
+    }
+
+    pub fn backups_dir(&self) -> &Path {
+        &self.backups_dir
+    }
+
+    pub fn reload_from_disk(&self) -> Result<(), String> {
+        let content = fs::read_to_string(&self.data_path)
+            .map_err(|e| format!("فشل قراءة قاعدة البيانات: {e}"))?;
+        let parsed = serde_json::from_str::<AppData>(&content)
+            .map_err(|e| format!("تنسيق قاعدة البيانات تالف: {e}"))?;
+        *self.data.write() = parsed;
+        Ok(())
+    }
+
+    pub fn get_stats(&self) -> DataStats {
+        let d = self.data.read();
+        let db_size_bytes = fs::metadata(&self.data_path).map(|m| m.len()).unwrap_or(0);
+        DataStats {
+            clients_count: d.clients.len(),
+            favorites_count: d.favorites.len(),
+            recents_count: d.recents.len(),
+            tags_count: d.design_tags.len(),
+            data_dir: self.base_dir.to_string_lossy().to_string(),
+            db_size_bytes,
+        }
     }
 
     fn write_atomic(path: &Path, data: &AppData) -> Result<(), String> {
@@ -355,8 +483,12 @@ impl AppStore {
         Ok(())
     }
 
-    /// Full prefix-aware path sync across clients, favorites, recents, and design_tags
-    pub fn sync_renamed_path(&self, old_path: &str, new_path: &str, new_name: &str) -> Result<usize, String> {
+    pub fn sync_renamed_path(
+        &self,
+        old_path: &str,
+        new_path: &str,
+        new_name: &str,
+    ) -> Result<usize, String> {
         let mut data = self.data.write();
         let mut updated = 0usize;
 
@@ -414,26 +546,26 @@ impl AppStore {
     pub fn get_public_settings(&self) -> PublicSettings {
         let s = &self.data.read().settings;
         let plain_key = dpapi::unprotect_secret(&s.gemini_api_key_encrypted).unwrap_or_default();
-        let has_key = !plain_key.is_empty();
-        let masked = if plain_key.len() > 8 {
-            format!(
-                "{}••••••{}",
-                &plain_key[..4],
-                &plain_key[plain_key.len() - 4..]
-            )
-        } else if has_key {
-            "••••••••".to_string()
-        } else {
-            String::new()
-        };
+        let plain_gh = dpapi::unprotect_secret(&s.github_token_encrypted).unwrap_or_default();
 
         PublicSettings {
             master_clients_path: s.master_clients_path.clone(),
             default_template_path: s.default_template_path.clone(),
-            has_gemini_api_key: has_key,
-            gemini_api_key_masked: masked,
+            has_gemini_api_key: !plain_key.is_empty(),
+            gemini_api_key_masked: mask_secret(&plain_key),
             gemini_model: s.gemini_model.clone(),
             theme: s.theme.clone(),
+            accent_color: s.accent_color.clone(),
+            ui_scale: s.ui_scale.clone(),
+            safe_delete_default: s.safe_delete_default,
+            auto_check_updates: s.auto_check_updates,
+            auto_backup_before_update: s.auto_backup_before_update,
+            update_repo: s.update_repo.clone(),
+            has_github_token: !plain_gh.is_empty(),
+            github_token_masked: mask_secret(&plain_gh),
+            last_update_check: s.last_update_check.clone(),
+            data_dir: self.base_dir.to_string_lossy().to_string(),
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
         }
     }
 
@@ -443,33 +575,71 @@ impl AppStore {
         (key, s.gemini_model.clone())
     }
 
-    pub fn update_settings(
-        &self,
-        master_clients_path: Option<String>,
-        default_template_path: Option<String>,
-        gemini_api_key: Option<String>,
-        gemini_model: Option<String>,
-        theme: Option<String>,
-    ) -> Result<PublicSettings, String> {
+    pub fn get_update_credentials(&self) -> (String, String, bool) {
+        let s = &self.data.read().settings;
+        let token = dpapi::unprotect_secret(&s.github_token_encrypted).unwrap_or_default();
+        (
+            s.update_repo.trim().to_string(),
+            token,
+            s.auto_backup_before_update,
+        )
+    }
+
+    pub fn apply_settings_patch(&self, patch: SettingsPatch) -> Result<PublicSettings, String> {
         {
             let mut data = self.data.write();
-            if let Some(p) = master_clients_path {
-                data.settings.master_clients_path = clean_windows_path(&p);
+            let s = &mut data.settings;
+
+            if let Some(p) = patch.master_clients_path {
+                s.master_clients_path = clean_windows_path(&p);
             }
-            if let Some(p) = default_template_path {
-                data.settings.default_template_path = clean_windows_path(&p);
+            if let Some(p) = patch.default_template_path {
+                s.default_template_path = clean_windows_path(&p);
             }
-            if let Some(k) = gemini_api_key {
+            if patch.clear_gemini_api_key.unwrap_or(false) {
+                s.gemini_api_key_encrypted.clear();
+            } else if let Some(k) = patch.gemini_api_key {
                 let trimmed = k.trim();
-                data.settings.gemini_api_key_encrypted = dpapi::protect_secret(trimmed)?;
-            }
-            if let Some(m) = gemini_model {
-                if !m.trim().is_empty() {
-                    data.settings.gemini_model = m.trim().to_string();
+                if !trimmed.is_empty() {
+                    s.gemini_api_key_encrypted = dpapi::protect_secret(trimmed)?;
                 }
             }
-            if let Some(t) = theme {
-                data.settings.theme = t;
+            if let Some(m) = patch.gemini_model {
+                if !m.trim().is_empty() {
+                    s.gemini_model = m.trim().to_string();
+                }
+            }
+            if let Some(t) = patch.theme {
+                s.theme = t;
+            }
+            if let Some(a) = patch.accent_color {
+                s.accent_color = a;
+            }
+            if let Some(sc) = patch.ui_scale {
+                s.ui_scale = sc;
+            }
+            if let Some(v) = patch.safe_delete_default {
+                s.safe_delete_default = v;
+            }
+            if let Some(v) = patch.auto_check_updates {
+                s.auto_check_updates = v;
+            }
+            if let Some(v) = patch.auto_backup_before_update {
+                s.auto_backup_before_update = v;
+            }
+            if let Some(repo) = patch.update_repo {
+                s.update_repo = repo.trim().to_string();
+            }
+            if patch.clear_github_token.unwrap_or(false) {
+                s.github_token_encrypted.clear();
+            } else if let Some(tok) = patch.github_token {
+                let trimmed = tok.trim();
+                if !trimmed.is_empty() {
+                    s.github_token_encrypted = dpapi::protect_secret(trimmed)?;
+                }
+            }
+            if let Some(ts) = patch.last_update_check {
+                s.last_update_check = ts;
             }
             self.save_locked(&data)?;
         }

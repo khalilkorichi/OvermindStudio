@@ -19,14 +19,12 @@ pub fn run() {
         .setup({
             let store_clone = store.clone();
             move |app| {
-                // Seed bundled YAML templates into %APPDATA%/OvermindStudio/templates on first run
                 let resource_dir = app
                     .path()
                     .resource_dir()
                     .ok()
                     .map(|p| p.join("resources").join("templates"));
 
-                // Dev fallback if running via `cargo tauri dev`
                 let dev_templates = std::path::PathBuf::from("resources").join("templates");
                 let src = resource_dir
                     .filter(|p| p.exists())
@@ -75,6 +73,13 @@ pub fn run() {
             commands::test_gemini_api,
             commands::get_settings,
             commands::save_settings,
+            commands::get_data_stats,
+            commands::get_backups,
+            commands::create_backup_now,
+            commands::restore_backup_by_id,
+            commands::delete_backup_by_id,
+            commands::check_app_updates,
+            commands::install_app_update,
             commands::open_path,
             commands::reveal_path,
             commands::get_thumbnail,

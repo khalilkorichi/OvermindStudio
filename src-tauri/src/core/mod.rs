@@ -1,3 +1,4 @@
+pub mod backup;
 pub mod chronological_renamer;
 pub mod client_manager;
 pub mod dpapi;
@@ -7,3 +8,4 @@ pub mod review_pipeline;
 pub mod store;
 pub mod temp_cleaner;
 pub mod template_engine;
+pub mod updater;

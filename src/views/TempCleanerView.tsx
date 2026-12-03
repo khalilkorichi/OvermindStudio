@@ -25,6 +25,10 @@ export const TempCleanerView: React.FC<{
   }, [onNotify]);
 
   useEffect(() => {
+    api
+      .getSettings()
+      .then((s) => setUseRecycleBin(s.safe_delete_default))
+      .catch(() => {});
     load();
   }, [load]);
 

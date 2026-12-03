@@ -93,7 +93,7 @@ export const TemplateGeneratorView: React.FC<{
 
   const handleSetDefault = async () => {
     if (!targetDir.trim()) return;
-    await api.saveSettings({ defaultTemplatePath: targetDir });
+    await api.saveSettings({ default_template_path: targetDir });
     onNotify("تم حفظ المسار كافتراضي لمنشئ القوالب", "success");
   };
 

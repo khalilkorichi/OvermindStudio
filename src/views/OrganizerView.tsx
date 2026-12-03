@@ -280,8 +280,8 @@ export const OrganizerView: React.FC<{
   const handleSaveApiSettings = async () => {
     try {
       const s = await api.saveSettings({
-        geminiApiKey: apiKeyInput.trim() ? apiKeyInput.trim() : undefined,
-        geminiModel: selectedModel,
+        gemini_api_key: apiKeyInput.trim() ? apiKeyInput.trim() : undefined,
+        gemini_model: selectedModel,
       });
       setApiKeyMasked(s.gemini_api_key_masked);
       setApiKeyInput("");

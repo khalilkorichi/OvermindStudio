@@ -2,9 +2,11 @@ import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
   ApproveBatchResult,
+  BackupManifest,
   CleanResult,
   ClientRecord,
   DashboardSummary,
+  DataStats,
   FavoriteRecord,
   MigrationExecutionResult,
   MigrationPlan,
@@ -15,9 +17,11 @@ import type {
   RenamerOptions,
   ReviewDesignItem,
   ScannedClientFolder,
+  SettingsPatch,
   TempFolderItem,
   TemplateInfo,
   TemplatePreview,
+  UpdateCheckResult,
 } from "./types";
 
 export const api = {
@@ -125,15 +129,20 @@ export const api = {
   testGeminiApi: (apiKeyOverride?: string, modelOverride?: string) =>
     invoke<string>("test_gemini_api", { apiKeyOverride, modelOverride }),
 
-  // Settings & Shell & Media
+  // Settings, Backups & Auto-Updater
   getSettings: () => invoke<PublicSettings>("get_settings"),
-  saveSettings: (args: {
-    masterClientsPath?: string;
-    defaultTemplatePath?: string;
-    geminiApiKey?: string;
-    geminiModel?: string;
-    theme?: string;
-  }) => invoke<PublicSettings>("save_settings", args),
+  saveSettings: (patch: SettingsPatch) => invoke<PublicSettings>("save_settings", { patch }),
+  getDataStats: () => invoke<DataStats>("get_data_stats"),
+  getBackups: () => invoke<BackupManifest[]>("get_backups"),
+  createBackupNow: (reason?: string) => invoke<BackupManifest>("create_backup_now", { reason }),
+  restoreBackupById: (backupId: string) => invoke<string>("restore_backup_by_id", { backupId }),
+  deleteBackupById: (backupId: string) => invoke<void>("delete_backup_by_id", { backupId }),
+  checkAppUpdates: (repoOverride?: string) =>
+    invoke<UpdateCheckResult>("check_app_updates", { repoOverride }),
+  installAppUpdate: (info: UpdateCheckResult) =>
+    invoke<string>("install_app_update", { info }),
+
+  // Shell & Media
   openPath: (path: string) => invoke<void>("open_path", { path }),
   revealPath: (path: string) => invoke<void>("reveal_path", { path }),
   getThumbnail: (filepath: string, maxSize = 144) =>

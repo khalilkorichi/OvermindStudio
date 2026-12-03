@@ -3,6 +3,9 @@ use std::path::Path;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
 
+use crate::core::backup::{
+    create_backup, delete_backup, list_backups, restore_backup, BackupManifest,
+};
 use crate::core::chronological_renamer::{
     execute_chronological_renames, recompute_statuses, scan_and_plan_renames,
     RenameExecutionResult, RenamerItem, RenamerOptions,
@@ -20,13 +23,18 @@ use crate::core::organizer::{
 use crate::core::review_pipeline::{
     approve_batch, approve_design_file, scan_all_reviews, ApproveBatchResult, ReviewDesignItem,
 };
-use crate::core::store::{AppStore, ClientRecord, FavoriteRecord, PublicSettings, RecentRecord};
+use crate::core::store::{
+    AppStore, ClientRecord, DataStats, FavoriteRecord, PublicSettings, RecentRecord, SettingsPatch,
+};
 use crate::core::temp_cleaner::{
     clean_temp_folder, scan_all_temp_folders, CleanResult, TempFolderItem,
 };
 use crate::core::template_engine::{
     apply_template, list_templates, preview_template, save_custom_template, TemplateInfo,
     TemplatePreview,
+};
+use crate::core::updater::{
+    check_for_updates, download_and_prepare_update, UpdateCheckResult,
 };
 
 pub struct AppState {
@@ -354,7 +362,9 @@ pub fn generate_from_template(
     target_dir: String,
 ) -> Result<usize, String> {
     let created = apply_template(&template_path, &target_dir)?;
-    let _ = state.store.add_recent("folder", &format!("قالب: {target_dir}"), &target_dir);
+    let _ = state
+        .store
+        .add_recent("folder", &format!("قالب: {target_dir}"), &target_dir);
     Ok(created)
 }
 
@@ -407,9 +417,10 @@ pub async fn scan_organizer_path(
     mode: String,
 ) -> Result<Vec<ScannedClientFolder>, String> {
     if mode.eq_ignore_ascii_case("MASTER") {
-        let _ = state
-            .store
-            .update_settings(Some(dir_path.clone()), None, None, None, None);
+        let _ = state.store.apply_settings_patch(SettingsPatch {
+            master_clients_path: Some(dir_path.clone()),
+            ..Default::default()
+        });
     }
     tokio::task::spawn_blocking(move || scan_organizer_directory(&dir_path, &mode))
         .await
@@ -470,7 +481,7 @@ pub async fn test_gemini_api(
     test_gemini_connection(&key, &model).await
 }
 
-// ─── Settings & Media & Shell ──────────────────────────────────────────────
+// ─── Settings, Backups & Auto-Updater ──────────────────────────────────────
 
 #[tauri::command]
 pub fn get_settings(state: State<'_, AppState>) -> PublicSettings {
@@ -480,20 +491,76 @@ pub fn get_settings(state: State<'_, AppState>) -> PublicSettings {
 #[tauri::command]
 pub fn save_settings(
     state: State<'_, AppState>,
-    master_clients_path: Option<String>,
-    default_template_path: Option<String>,
-    gemini_api_key: Option<String>,
-    gemini_model: Option<String>,
-    theme: Option<String>,
+    patch: SettingsPatch,
 ) -> Result<PublicSettings, String> {
-    state.store.update_settings(
-        master_clients_path,
-        default_template_path,
-        gemini_api_key,
-        gemini_model,
-        theme,
+    state.store.apply_settings_patch(patch)
+}
+
+#[tauri::command]
+pub fn get_data_stats(state: State<'_, AppState>) -> DataStats {
+    state.store.get_stats()
+}
+
+#[tauri::command]
+pub fn get_backups(state: State<'_, AppState>) -> Vec<BackupManifest> {
+    list_backups(&state.store)
+}
+
+#[tauri::command]
+pub fn create_backup_now(
+    state: State<'_, AppState>,
+    reason: Option<String>,
+) -> Result<BackupManifest, String> {
+    create_backup(
+        &state.store,
+        reason.as_deref().unwrap_or("نسخة احتياطية يدوية"),
     )
 }
+
+#[tauri::command]
+pub fn restore_backup_by_id(
+    state: State<'_, AppState>,
+    backup_id: String,
+) -> Result<String, String> {
+    restore_backup(&state.store, &backup_id)
+}
+
+#[tauri::command]
+pub fn delete_backup_by_id(state: State<'_, AppState>, backup_id: String) -> Result<(), String> {
+    delete_backup(&state.store, &backup_id)
+}
+
+#[tauri::command]
+pub async fn check_app_updates(
+    state: State<'_, AppState>,
+    repo_override: Option<String>,
+) -> Result<UpdateCheckResult, String> {
+    check_for_updates(&state.store, repo_override).await
+}
+
+#[tauri::command]
+pub async fn install_app_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    info: UpdateCheckResult,
+) -> Result<String, String> {
+    let app_clone = app.clone();
+    let backup_id = download_and_prepare_update(&state.store, &info, move |progress| {
+        let _ = app_clone.emit("update-progress", progress);
+    })
+    .await?;
+
+    // Give the UI 400ms to render 100% status, then cleanly exit so the detached swapper replaces and relaunches
+    let app_exit = app.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+        app_exit.exit(0);
+    });
+
+    Ok(backup_id)
+}
+
+// ─── Shell & Media ─────────────────────────────────────────────────────────
 
 #[tauri::command]
 pub fn open_path(path: String) -> Result<(), String> {
@@ -512,7 +579,7 @@ pub async fn get_thumbnail(
     max_size: Option<u32>,
 ) -> Result<String, String> {
     let thumbs = state.thumbs.clone();
-    let size = max_size.unwrap_or(160);
+    let size = max_size.unwrap_or(144);
     tokio::task::spawn_blocking(move || thumbs.get_or_generate(&filepath, size))
         .await
         .map_err(|e| format!("Thumb error: {e}"))?
