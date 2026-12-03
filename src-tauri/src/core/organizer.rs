@@ -148,6 +148,7 @@ pub struct LeftoverFolderCandidate {
     pub relative_path: String,
     pub is_verified_empty: bool,
     pub remaining_real_files: usize,
+    pub remaining_file_names: Vec<String>,
     pub os_junk_files: Vec<String>,
     pub nested_dirs_count: usize,
 }
@@ -312,7 +313,13 @@ fn heuristic_category(file: &ScannedFile) -> (String, String) {
     let lower_name = file.filename.to_lowercase();
     let ext = file.extension.as_str();
 
-    if lower_name.contains("logo") || lower_path.contains("logo") || lower_name.contains("شعار") {
+    if lower_name.contains("logo")
+        || lower_path.contains("logo")
+        || lower_name.contains("شعار")
+        || lower_path.contains("شعار")
+        || lower_name.contains("لوجو")
+        || lower_name.contains("لوغو")
+    {
         return (
             "_Brand_Assets\\01_Logos".to_string(),
             "شعار الهوية البصرية".to_string(),
@@ -321,6 +328,7 @@ fn heuristic_category(file: &ScannedFile) -> (String, String) {
     if matches!(ext, "ttf" | "otf" | "woff" | "woff2")
         || lower_path.contains("font")
         || lower_path.contains("خطوط")
+        || lower_name.contains("خط_")
     {
         return (
             "_Brand_Assets\\02_Fonts".to_string(),
@@ -329,15 +337,27 @@ fn heuristic_category(file: &ScannedFile) -> (String, String) {
     }
     if lower_name.contains("guideline")
         || lower_name.contains("brandbook")
+        || lower_name.contains("styleguide")
         || lower_name.contains("palette")
+        || lower_name.contains("identity")
+        || lower_path.contains("brand")
         || lower_name.contains("هوية")
+        || lower_path.contains("هوية")
+        || lower_path.contains("الهوية")
+        || lower_name.contains("ألوان")
+        || lower_name.contains("الوان")
+        || lower_path.contains("ملحقات")
     {
         return (
             "_Brand_Assets\\03_Colors_Guidelines".to_string(),
-            "دليل الهوية والألوان".to_string(),
+            "دليل وملحقات الهوية البصرية".to_string(),
         );
     }
-    if lower_name.contains("mockup") || lower_path.contains("mockup") || lower_name.contains("موكاب")
+    if lower_name.contains("mockup")
+        || lower_path.contains("mockup")
+        || lower_name.contains("موكاب")
+        || lower_path.contains("موكاب")
+        || lower_path.contains("مراجع")
     {
         return (
             "_Brand_Assets\\04_Mockups_References".to_string(),
@@ -810,17 +830,25 @@ where
 
     let mut created_dirs = Vec::new();
     let mut created_dirs_set = HashSet::new();
+    let mut protected_target_dirs = HashSet::<String>::new();
 
-    // In COPY mode, pre-create the full template skeleton; in In-Place MOVE mode,
-    // create directories on-demand so we never litter the client's live folder with empty folders.
-    if !is_in_place {
-        for rel in &plan.precreated_folders {
-            let _ = ensure_dir_tracking_created(
-                &target_root.join(rel),
-                target_root,
-                &mut created_dirs,
-                &mut created_dirs_set,
-            );
+    // Always build and protect the full approved standard folder hierarchy
+    // (_Brand_Assets/* + active YYYY/MM_Month/*) in BOTH In-Place MOVE and COPY modes!
+    for rel in &plan.precreated_folders {
+        let full_dir = target_root.join(rel);
+        let _ = ensure_dir_tracking_created(
+            &full_dir,
+            target_root,
+            &mut created_dirs,
+            &mut created_dirs_set,
+        );
+        let mut prot_cur = full_dir.as_path();
+        while !same_path_ci(prot_cur, target_root) {
+            protected_target_dirs.insert(normalize_path_key(&prot_cur.to_string_lossy()));
+            match prot_cur.parent() {
+                Some(p) => prot_cur = p,
+                None => break,
+            }
         }
     }
 
@@ -847,7 +875,6 @@ where
     let mut undo_moves = Vec::new();
     let mut store_path_updates = Vec::new();
     let mut candidate_cleanup_dirs = HashSet::<PathBuf>::new();
-    let mut protected_target_dirs = HashSet::<String>::new();
 
     for (idx, item) in plan.items.iter().enumerate() {
         let percent = (((idx + 1) as f64 / total as f64) * 100.0).round() as u8;
@@ -1212,10 +1239,48 @@ pub fn post_migration_action(source_root: &str, action: &str) -> Result<String, 
     }
 }
 
-const OS_JUNK_FILENAMES: &[&str] = &["thumbs.db", "desktop.ini", ".ds_store"];
+const OS_JUNK_FILENAMES: &[&str] = &[
+    "thumbs.db",
+    "ehthumbs.db",
+    "ehthumbs_vista.db",
+    "desktop.ini",
+    ".ds_store",
+    ".localized",
+    ".bridgesort",
+    ".bridgelabels",
+    ".bridgelabelsandratings",
+    ".bridgecache",
+    ".bridgecachet",
+    "_migration_log.json",
+    ".gitkeep",
+];
 
-fn is_os_junk_file(name: &str) -> bool {
-    OS_JUNK_FILENAMES.contains(&name.to_lowercase().as_str())
+fn is_os_or_hidden_junk(path: &Path, name: &str) -> bool {
+    let lower = name.to_lowercase();
+    // Known Windows / macOS / Adobe Bridge cache & metadata junk
+    if OS_JUNK_FILENAMES.contains(&lower.as_str())
+        || lower.starts_with("._")
+        || lower.starts_with(".bridge")
+    {
+        return true;
+    }
+
+    // On Windows, treat files marked BOTH HIDDEN (0x2) and SYSTEM (0x4) as OS metadata junk
+    // (these are invisible in Windows Explorer by default)
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            let attrs = meta.file_attributes();
+            const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+            const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
+            if (attrs & FILE_ATTRIBUTE_HIDDEN) != 0 && (attrs & FILE_ATTRIBUTE_SYSTEM) != 0 {
+                return true;
+            }
+        }
+    }
+
+    false
 }
 
 fn is_standard_organized_top_dir(name: &str) -> bool {
@@ -1225,33 +1290,97 @@ fn is_standard_organized_top_dir(name: &str) -> bool {
     name.len() == 4 && name.chars().all(|c| c.is_ascii_digit()) && name.starts_with("20")
 }
 
-fn inspect_folder_emptiness(dir: &Path) -> (usize, Vec<String>, usize) {
-    let mut real_files = 0usize;
-    let mut junk = Vec::new();
-    let mut nested_dirs = 0usize;
+#[derive(Default)]
+struct DirInspectionSummary {
+    real_files: usize,
+    sample_real_names: Vec<String>,
+    os_junk: Vec<String>,
+    nested_dirs: usize,
+}
 
-    for entry in WalkDir::new(dir).follow_links(false).into_iter().flatten() {
-        if entry.depth() == 0 {
+/// Fast single-pass recursive bottom-up inspection (strictly O(N) across the subtree).
+/// Never re-walks any subdirectory twice!
+fn inspect_tree_single_pass(
+    dir: &Path,
+    protected_keys: &HashSet<String>,
+    out_summaries: &mut std::collections::HashMap<PathBuf, DirInspectionSummary>,
+) -> DirInspectionSummary {
+    let mut acc = DirInspectionSummary::default();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return acc;
+    };
+
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Ok(ft) = entry.file_type() else {
             continue;
-        }
-        if entry.file_type().is_dir() {
-            nested_dirs += 1;
-            continue;
-        }
-        if entry.file_type().is_file() {
+        };
+
+        if ft.is_dir() {
+            let child_key = normalize_path_key(&p.to_string_lossy());
+            if protected_keys.contains(&child_key) {
+                // Protected organized folder nested inside a legacy parent — treat parent as non-empty
+                acc.real_files += 1;
+                if acc.sample_real_names.len() < 5 {
+                    acc.sample_real_names.push(format!(
+                        "[مجلد منظم: {}]",
+                        entry.file_name().to_string_lossy()
+                    ));
+                }
+                continue;
+            }
+            acc.nested_dirs += 1;
+            let child = inspect_tree_single_pass(&p, protected_keys, out_summaries);
+            acc.real_files += child.real_files;
+            acc.nested_dirs += child.nested_dirs;
+            for n in child.sample_real_names {
+                if acc.sample_real_names.len() < 5 {
+                    acc.sample_real_names.push(n);
+                }
+            }
+            for j in child.os_junk {
+                if acc.os_junk.len() < 8 && !acc.os_junk.contains(&j) {
+                    acc.os_junk.push(j);
+                }
+            }
+        } else if ft.is_file() {
             let fname = entry.file_name().to_string_lossy().to_string();
-            if is_os_junk_file(&fname) {
-                junk.push(fname);
+            if is_os_or_hidden_junk(&p, &fname) {
+                if acc.os_junk.len() < 8 && !acc.os_junk.contains(&fname) {
+                    acc.os_junk.push(fname);
+                }
             } else {
-                real_files += 1;
+                acc.real_files += 1;
+                if acc.sample_real_names.len() < 5 {
+                    acc.sample_real_names.push(fname);
+                }
             }
         }
     }
-    (real_files, junk, nested_dirs)
+
+    out_summaries.insert(
+        dir.to_path_buf(),
+        DirInspectionSummary {
+            real_files: acc.real_files,
+            sample_real_names: acc.sample_real_names.clone(),
+            os_junk: acc.os_junk.clone(),
+            nested_dirs: acc.nested_dirs,
+        },
+    );
+    acc
 }
 
-/// Scans legacy/source directories inside `source_root` (plus any recorded move sources from the session)
-/// and verifies whether each directory is completely free of real user files before offering deletion.
+fn inspect_folder_emptiness_live(dir: &Path) -> (usize, Vec<String>, Vec<String>, usize) {
+    let mut map = std::collections::HashMap::new();
+    let empty_prot = HashSet::new();
+    let s = inspect_tree_single_pass(dir, &empty_prot, &mut map);
+    (s.real_files, s.sample_real_names, s.os_junk, s.nested_dirs)
+}
+
+/// Fast O(N) scanner for legacy/old folders inside `source_root`:
+/// - Accurately distinguishes real user files from hidden OS/Adobe/Mac junk.
+/// - Finds nested empty legacy subfolders even if a parent folder still contains a skipped file.
+/// - Protects all standard organized folders (`_Brand_Assets`, `20xx/*`) and active destination folders.
 pub fn scan_leftover_empty_folders(
     undo_dir: &Path,
     source_root: &str,
@@ -1264,31 +1393,19 @@ pub fn scan_leftover_empty_folders(
 
     let root_key = normalize_path_key(&root.to_string_lossy());
     let mut protected_keys = HashSet::<String>::new();
-    let mut candidate_dirs = BTreeSet::<PathBuf>::new();
 
-    // Load session (if provided) to protect destination dirs and include all moved-from parent dirs
+    // Protect destinations recorded in the latest undo session
     if let Some(sid) = session_id {
         let sess_path = undo_dir.join(format!("{sid}.json"));
         if let Ok(raw) = fs::read_to_string(&sess_path) {
             if let Ok(sess) = serde_json::from_str::<MigrationUndoSession>(&raw) {
+                for created in &sess.created_dirs {
+                    protected_keys.insert(normalize_path_key(created));
+                }
                 for mv in &sess.moves {
-                    // Protect target folders & their ancestors
                     if let Some(mut cur) = Path::new(&mv.target).parent() {
                         while !same_path_ci(cur, root) {
                             protected_keys.insert(normalize_path_key(&cur.to_string_lossy()));
-                            match cur.parent() {
-                                Some(p) => cur = p,
-                                None => break,
-                            }
-                        }
-                    }
-                    // Add source parent dirs (top-most non-protected ancestor inside root)
-                    if let Some(mut cur) = Path::new(&mv.source).parent() {
-                        while !same_path_ci(cur, root) {
-                            let k = normalize_path_key(&cur.to_string_lossy());
-                            if k.starts_with(&format!("{root_key}\\")) && cur.exists() {
-                                candidate_dirs.insert(cur.to_path_buf());
-                            }
                             match cur.parent() {
                                 Some(p) => cur = p,
                                 None => break,
@@ -1300,7 +1417,8 @@ pub fn scan_leftover_empty_folders(
         }
     }
 
-    // Also inspect all top-level non-standard legacy folders inside `source_root`
+    // Collect top-level non-standard legacy folders inside `source_root`
+    let mut legacy_top_dirs = Vec::new();
     if let Ok(entries) = fs::read_dir(root) {
         for entry in entries.flatten() {
             let p = entry.path();
@@ -1308,40 +1426,51 @@ pub fn scan_leftover_empty_folders(
                 continue;
             }
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with('.') || is_standard_organized_top_dir(&name) {
+            let k = normalize_path_key(&p.to_string_lossy());
+            if name.starts_with('.') || is_standard_organized_top_dir(&name) || protected_keys.contains(&k) {
                 continue;
             }
-            candidate_dirs.insert(p);
+            legacy_top_dirs.push(p);
         }
     }
 
-    // Filter out protected target folders and keep the highest empty legacy root (avoid redundant child entries when parent is already verified empty)
-    let mut raw_candidates: Vec<(PathBuf, usize, Vec<String>, usize)> = Vec::new();
-    for dir in candidate_dirs {
-        let key = normalize_path_key(&dir.to_string_lossy());
-        if key == root_key || protected_keys.contains(&key) || !dir.exists() {
-            continue;
-        }
-        let (real_files, junk, nested_dirs) = inspect_folder_emptiness(&dir);
-        raw_candidates.push((dir, real_files, junk, nested_dirs));
+    // Single-pass O(N) inspection of all legacy subtrees
+    let mut summaries = std::collections::HashMap::<PathBuf, DirInspectionSummary>::new();
+    for top in &legacy_top_dirs {
+        inspect_tree_single_pass(top, &protected_keys, &mut summaries);
     }
 
-    // Sort shallowest first so if a parent folder is already verified empty, its empty children don't clutter the list
-    raw_candidates.sort_by_key(|(p, _, _, _)| p.components().count());
+    // Sort shallowest first so if a parent folder is already verified empty, we collapse its empty children cleanly,
+    // while STILL surfacing empty subfolders inside a non-empty parent!
+    let mut all_dirs: Vec<PathBuf> = summaries.keys().cloned().collect();
+    all_dirs.sort_by_key(|p| p.components().count());
 
     let mut accepted_empty_roots: Vec<String> = Vec::new();
     let mut results = Vec::new();
 
-    for (dir, real_files, junk, nested_dirs) in raw_candidates {
+    for dir in all_dirs {
         let dir_key = normalize_path_key(&dir.to_string_lossy());
-        let covered_by_empty_parent = accepted_empty_roots
+        if dir_key == root_key || protected_keys.contains(&dir_key) {
+            continue;
+        }
+        if accepted_empty_roots
             .iter()
-            .any(|parent_key| dir_key.starts_with(&format!("{parent_key}\\")));
-        if covered_by_empty_parent {
+            .any(|parent_key| dir_key.starts_with(&format!("{parent_key}\\")))
+        {
             continue;
         }
 
-        let is_verified_empty = real_files == 0;
+        let Some(summary) = summaries.get(&dir) else {
+            continue;
+        };
+        let is_verified_empty = summary.real_files == 0;
+
+        // Only include non-empty folders if they are top-level legacy folders (avoid cluttering UI with every non-empty subfolder)
+        let is_top_legacy = legacy_top_dirs.iter().any(|t| same_path_ci(t, &dir));
+        if !is_verified_empty && !is_top_legacy {
+            continue;
+        }
+
         if is_verified_empty {
             accepted_empty_roots.push(dir_key);
         }
@@ -1355,13 +1484,14 @@ pub fn scan_leftover_empty_folders(
             folder_path: dir.to_string_lossy().to_string(),
             relative_path: rel,
             is_verified_empty,
-            remaining_real_files: real_files,
-            os_junk_files: junk,
-            nested_dirs_count: nested_dirs,
+            remaining_real_files: summary.real_files,
+            remaining_file_names: summary.sample_real_names.clone(),
+            os_junk_files: summary.os_junk.clone(),
+            nested_dirs_count: summary.nested_dirs,
         });
     }
 
-    // Put verified empty folders first, then protected non-empty folders
+    // Verified empty folders first, then protected non-empty top-level legacy folders
     results.sort_by(|a, b| {
         b.is_verified_empty
             .cmp(&a.is_verified_empty)
@@ -1382,7 +1512,6 @@ pub fn delete_verified_empty_folders(
     let root = Path::new(source_root);
     let root_key = normalize_path_key(&root.to_string_lossy());
 
-    // Delete deepest first in case nested folders were passed
     let mut paths: Vec<PathBuf> = folder_paths.iter().map(PathBuf::from).collect();
     paths.sort_by(|a, b| b.components().count().cmp(&a.components().count()));
 
@@ -1396,14 +1525,13 @@ pub fn delete_verified_empty_folders(
             continue;
         }
         let key = normalize_path_key(&p.to_string_lossy());
-        // Safety guard: strictly must be a child inside source_root
         if key == root_key || !key.starts_with(&format!("{root_key}\\")) {
             errors.push(format!("مسار مرفوض خارج مجلد العميل: {}", p.display()));
             continue;
         }
 
         // Strict live re-verification on disk right before deletion!
-        let (real_files, _, _) = inspect_folder_emptiness(&p);
+        let (real_files, _, _, _) = inspect_folder_emptiness_live(&p);
         if real_files > 0 {
             skipped_non_empty += 1;
             continue;
@@ -1426,7 +1554,6 @@ pub fn delete_verified_empty_folders(
         }
     }
 
-    // Record newly removed folders into the Undo session if present
     if !deleted_list.is_empty() {
         if let Some(sid) = session_id {
             let sess_path = undo_dir.join(format!("{sid}.json"));
@@ -1549,20 +1676,22 @@ mod tests {
         let client_dir = root.join("GammaClient");
         let undo_dir = root.join("undo_sessions");
 
-        // Folder 1: has a moved file + leftover Windows Thumbs.db
+        // Folder 1: has a moved file + leftover Windows Thumbs.db + macOS ._ fork + Adobe .BridgeSort
         let old_with_junk = client_dir.join("Old_Photos");
         fs::create_dir_all(&old_with_junk).unwrap();
         fs::write(old_with_junk.join("shot_2026_03.jpg"), b"jpg").unwrap();
         fs::write(old_with_junk.join("Thumbs.db"), b"windows_thumb_cache").unwrap();
+        fs::write(old_with_junk.join("._shot_2026_03.jpg"), b"mac_fork").unwrap();
+        fs::write(old_with_junk.join(".BridgeSort"), b"adobe_bridge").unwrap();
 
-        // Folder 2: has a file that we will SKIP, so it MUST be protected from deletion!
+        // Folder 2: has a file that we will SKIP + an empty nested subfolder inside it
         let old_with_skipped = client_dir.join("Keep_Me");
-        fs::create_dir_all(&old_with_skipped).unwrap();
+        let empty_nested_inside_kept = old_with_skipped.join("Empty_Sub");
+        fs::create_dir_all(&empty_nested_inside_kept).unwrap();
         fs::write(old_with_skipped.join("contract.docx"), b"doc").unwrap();
 
         let scanned = scan_organizer_directory(&client_dir.to_string_lossy(), "SINGLE").unwrap();
         let mut plan = build_heuristic_plan(&scanned[0], "MOVE");
-        // Mark contract.docx as SKIP
         for it in &mut plan.items {
             if it.filename == "contract.docx" {
                 it.action = "SKIP".to_string();
@@ -1572,10 +1701,12 @@ mod tests {
         let res = execute_migration_plan_with_undo(&undo_dir, None, &plan, |_| {}).unwrap();
         assert_eq!(res.succeeded, 1);
         assert_eq!(res.skipped, 1);
-        // Old_Photos still exists because of Thumbs.db
-        assert!(old_with_junk.exists());
+        // Full approved _Brand_Assets structure MUST exist even when no brand files were present!
+        assert!(client_dir.join("_Brand_Assets\\01_Logos").exists());
+        assert!(client_dir.join("_Brand_Assets\\02_Fonts").exists());
+        assert!(client_dir.join("_Brand_Assets\\03_Colors_Guidelines").exists());
+        assert!(client_dir.join("_Brand_Assets\\04_Mockups_References").exists());
 
-        // Now run verified leftover scan
         let leftovers = scan_leftover_empty_folders(
             &undo_dir,
             &client_dir.to_string_lossy(),
@@ -1583,28 +1714,43 @@ mod tests {
         )
         .unwrap();
 
+        // Standard _Brand_Assets must NEVER appear as a leftover!
+        assert!(!leftovers.iter().any(|x| x.relative_path.contains("_Brand_Assets")));
+
         let junk_entry = leftovers.iter().find(|x| x.relative_path == "Old_Photos").unwrap();
         assert!(junk_entry.is_verified_empty);
         assert_eq!(junk_entry.remaining_real_files, 0);
-        assert_eq!(junk_entry.os_junk_files, vec!["Thumbs.db".to_string()]);
+        assert!(junk_entry.os_junk_files.len() >= 3);
+
+        // Nested empty subfolder inside Keep_Me MUST be surfaced as verified empty!
+        let nested_empty = leftovers
+            .iter()
+            .find(|x| x.relative_path == "Keep_Me\\Empty_Sub")
+            .unwrap();
+        assert!(nested_empty.is_verified_empty);
 
         let keep_entry = leftovers.iter().find(|x| x.relative_path == "Keep_Me").unwrap();
         assert!(!keep_entry.is_verified_empty);
         assert_eq!(keep_entry.remaining_real_files, 1);
+        assert_eq!(keep_entry.remaining_file_names, vec!["contract.docx".to_string()]);
 
-        // Even if someone passes BOTH folders to delete_verified_empty_folders, Keep_Me MUST be skipped!
         let del_res = delete_verified_empty_folders(
             &undo_dir,
             &client_dir.to_string_lossy(),
-            &[junk_entry.folder_path.clone(), keep_entry.folder_path.clone()],
+            &[
+                junk_entry.folder_path.clone(),
+                nested_empty.folder_path.clone(),
+                keep_entry.folder_path.clone(),
+            ],
             false,
             Some(&res.session_id),
         )
         .unwrap();
 
-        assert_eq!(del_res.deleted_count, 1);
+        assert_eq!(del_res.deleted_count, 2);
         assert_eq!(del_res.skipped_non_empty, 1);
         assert!(!old_with_junk.exists());
+        assert!(!empty_nested_inside_kept.exists());
         assert!(old_with_skipped.exists());
         assert!(old_with_skipped.join("contract.docx").exists());
 

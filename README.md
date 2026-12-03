@@ -1,4 +1,4 @@
-# Overmind Studio (Rust Edition v1.5.0)
+# Overmind Studio (Rust Edition v1.5.1)
 
 إعادة بناء كاملة لمنصة **Overmind Studio** لإدارة أعمال المصممين وملفات العملاء بلغة **Rust (Tauri v2)** مع واجهة عربية احترافية (RTL) مخصصة لنظام Windows.
 

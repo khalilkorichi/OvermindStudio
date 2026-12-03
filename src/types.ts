@@ -300,6 +300,7 @@ export interface LeftoverFolderCandidate {
   relative_path: string;
   is_verified_empty: boolean;
   remaining_real_files: number;
+  remaining_file_names: string[];
   os_junk_files: string[];
   nested_dirs_count: number;
 }

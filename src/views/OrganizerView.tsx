@@ -1271,9 +1271,15 @@ export const OrganizerView: React.FC<{
                                       ` (مخلفات نظام فقط: ${lf.os_junk_files.slice(0, 2).join(", ")})`}
                                   </span>
                                 ) : (
-                                  <span className="text-amber-400 font-semibold flex items-center gap-1">
-                                    <ShieldAlert className="w-3 h-3" />
-                                    محمي — يحتوي على {lf.remaining_real_files} ملف متبقي
+                                  <span className="text-amber-400 font-semibold flex items-center gap-1 flex-wrap">
+                                    <ShieldAlert className="w-3 h-3 shrink-0" />
+                                    <span>محمي — يحتوي على {lf.remaining_real_files} ملف متبقي</span>
+                                    {lf.remaining_file_names.length > 0 && (
+                                      <span className="text-[var(--text-muted)] font-normal" dir="ltr">
+                                        ({lf.remaining_file_names.slice(0, 3).join(", ")}
+                                        {lf.remaining_real_files > 3 ? "…" : ""})
+                                      </span>
+                                    )}
                                   </span>
                                 )}
                               </div>
@@ -1436,6 +1442,10 @@ export const OrganizerView: React.FC<{
                             ) : (
                               <span className="text-amber-400 font-semibold">
                                 محمي — يحتوي على {lf.remaining_real_files} ملف متبقي
+                                {lf.remaining_file_names.length > 0 &&
+                                  ` (${lf.remaining_file_names.slice(0, 3).join(", ")}${
+                                    lf.remaining_real_files > 3 ? "…" : ""
+                                  })`}
                               </span>
                             )}
                           </div>
