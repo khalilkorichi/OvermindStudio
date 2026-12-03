@@ -64,8 +64,8 @@ pub struct AppSettings {
     pub auto_check_updates: bool,
     #[serde(default = "default_true")]
     pub auto_backup_before_update: bool,
-    #[serde(default)]
-    pub update_repo: String, // "owner/repo" on GitHub or local release folder path
+    #[serde(default = "default_update_repo")]
+    pub update_repo: String, // Built-in default: khalilkorichi/OvermindStudio
     #[serde(default)]
     pub github_token_encrypted: String,
     #[serde(default)]
@@ -92,6 +92,10 @@ fn default_true() -> bool {
     true
 }
 
+pub fn default_update_repo() -> String {
+    super::updater::OFFICIAL_UPDATE_REPO.to_string()
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -105,7 +109,7 @@ impl Default for AppSettings {
             safe_delete_default: true,
             auto_check_updates: true,
             auto_backup_before_update: true,
-            update_repo: String::new(),
+            update_repo: default_update_repo(),
             github_token_encrypted: String::new(),
             last_update_check: String::new(),
         }
@@ -245,7 +249,7 @@ impl AppStore {
 
         let data_path = base_dir.join("app_data.json");
 
-        let data = if data_path.exists() {
+        let mut data = if data_path.exists() {
             let content = fs::read_to_string(&data_path).unwrap_or_default();
             serde_json::from_str::<AppData>(&content).unwrap_or_default()
         } else {
@@ -253,6 +257,12 @@ impl AppStore {
             Self::write_atomic(&data_path, &empty)?;
             empty
         };
+
+        // Ensure official repository is automatically configured if empty
+        if data.settings.update_repo.trim().is_empty() {
+            data.settings.update_repo = default_update_repo();
+            let _ = Self::write_atomic(&data_path, &data);
+        }
 
         Ok(Self {
             base_dir,

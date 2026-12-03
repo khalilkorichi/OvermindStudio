@@ -31,6 +31,7 @@ pub fn run() {
                     .or_else(|| dev_templates.exists().then_some(dev_templates));
 
                 seed_builtin_templates(src.as_deref(), store_clone.templates_dir());
+                core::updater::cleanup_old_update_artifacts();
                 Ok(())
             }
         })

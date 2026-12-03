@@ -186,3 +186,21 @@ pub fn delete_path_safe(path: &str, permanent: bool) -> Result<(), String> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_windows_name_sanitization() {
+        assert_eq!(sanitize_windows_name("Client: A/B*C?"), "Client_ A_B_C_");
+        assert_eq!(sanitize_windows_name("CON"), "CON_");
+        assert_eq!(sanitize_windows_name("  شركة النخبة...  "), "شركة النخبة");
+    }
+
+    #[test]
+    fn test_auto_generate_code() {
+        assert_eq!(auto_generate_code("01_Overmind Studio"), "OS");
+        assert_eq!(auto_generate_code("37_بلاندو"), "بلا");
+    }
+}

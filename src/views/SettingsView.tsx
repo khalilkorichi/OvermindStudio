@@ -811,67 +811,22 @@ export const SettingsView: React.FC<{
             </div>
           )}
 
-          {/* Repository Connection Config */}
+          {/* Repository Connection Status & Toggles (Zero-Config Built-In) */}
           <div className="card p-5 space-y-4">
-            <h3 className="font-bold text-base flex items-center gap-2">
-              <GitBranch className="w-5 h-5 text-[var(--accent-1)]" />
-              إعدادات الربط المباشر بالمستودع
-            </h3>
-
-            <div>
-              <label className="block text-xs font-semibold mb-1.5">
-                مستودع التحديثات (GitHub: <code>owner/repo</code> أو رابط المستودع أو مجلد إصدارات محلي/شبكي)
-              </label>
-              <div className="flex gap-2">
-                <input
-                  value={updateRepo}
-                  onChange={(e) => setUpdateRepo(e.target.value)}
-                  className="input-field flex-1"
-                  dir="ltr"
-                  placeholder="username/OvermindStudio"
-                />
-                <button
-                  onClick={async () => {
-                    const p = await api.pickFolder("أو اختر مجلد إصدارات محلي يحتوي على latest.json");
-                    if (p) setUpdateRepo(p);
-                  }}
-                  className="btn-secondary"
-                >
-                  مجلد محلي
-                </button>
-              </div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="font-bold text-base flex items-center gap-2">
+                <GitBranch className="w-5 h-5 text-[var(--accent-1)]" />
+                الربط المباشر بالمستودع الرسمي
+              </h3>
+              <span className="px-3 py-1 rounded-full text-xs font-bold bg-emerald-500/15 text-emerald-400 flex items-center gap-1.5">
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                متصل تلقائياً ({settings.update_repo || "khalilkorichi/OvermindStudio"})
+              </span>
             </div>
 
-            <div>
-              <label className="block text-xs font-semibold mb-1.5">
-                رمز GitHub Token (اختياري — للمستودعات الخاصة فقط، مشفر عبر DPAPI)
-                {settings.has_github_token && (
-                  <span className="mr-2 text-emerald-400">
-                    محفوظ: {settings.github_token_masked}
-                  </span>
-                )}
-              </label>
-              <div className="flex gap-2">
-                <input
-                  type="password"
-                  value={ghToken}
-                  onChange={(e) => setGhToken(e.target.value)}
-                  className="input-field flex-1"
-                  dir="ltr"
-                  placeholder="github_pat_..."
-                />
-                {settings.has_github_token && (
-                  <button
-                    onClick={() =>
-                      patchSettings({ clear_github_token: true }, "تم مسح رمز GitHub")
-                    }
-                    className="btn-secondary text-rose-400"
-                  >
-                    مسح
-                  </button>
-                )}
-              </div>
-            </div>
+            <p className="text-xs text-[var(--text-muted)]">
+              البرنامج مرتبط بشكل مباشر وتلقائي بالمستودع الرسمي على GitHub — لا حاجة لإدخال أي روابط يدوياً. عند إصدار نسخة جديدة سيقوم البرنامج بإشعارك وتحديث نفسه مع حفظ نسخة احتياطية كاملة لبياناتك.
+            </p>
 
             <div className="space-y-3 pt-2 border-t border-[var(--border-subtle)]">
               <label className="flex items-center justify-between gap-3 cursor-pointer">
@@ -909,11 +864,86 @@ export const SettingsView: React.FC<{
               </label>
             </div>
 
-            <div className="flex justify-end pt-2">
-              <button onClick={handleSaveUpdateConfig} className="btn-primary">
-                حفظ إعدادات المستودع
-              </button>
-            </div>
+            {/* Optional Advanced Developer Override (Collapsed by default) */}
+            <details className="pt-3 border-t border-[var(--border-subtle)]">
+              <summary className="text-xs font-semibold text-[var(--text-muted)] cursor-pointer select-none hover:text-[var(--text-primary)]">
+                خيارات متقدمة للمطورين (تغيير مصدر التحديث أو إضافة Token لمستودع خاص)
+              </summary>
+              <div className="mt-4 space-y-3">
+                <div>
+                  <label className="block text-xs font-semibold mb-1.5">
+                    مصدر التحديث المخصص (اتركه على المستودع الرسمي افتراضياً)
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      value={updateRepo}
+                      onChange={(e) => setUpdateRepo(e.target.value)}
+                      className="input-field flex-1"
+                      dir="ltr"
+                      placeholder="khalilkorichi/OvermindStudio"
+                    />
+                    <button
+                      onClick={async () => {
+                        const p = await api.pickFolder("اختر مجلد إصدارات محلي يحتوي على latest.json");
+                        if (p) setUpdateRepo(p);
+                      }}
+                      className="btn-secondary"
+                    >
+                      مجلد محلي
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold mb-1.5">
+                    رمز GitHub Token (اختياري للمستودعات الخاصة — مشفر عبر DPAPI)
+                    {settings.has_github_token && (
+                      <span className="mr-2 text-emerald-400">
+                        محفوظ: {settings.github_token_masked}
+                      </span>
+                    )}
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="password"
+                      value={ghToken}
+                      onChange={(e) => setGhToken(e.target.value)}
+                      className="input-field flex-1"
+                      dir="ltr"
+                      placeholder="github_pat_..."
+                    />
+                    {settings.has_github_token && (
+                      <button
+                        onClick={() =>
+                          patchSettings({ clear_github_token: true }, "تم مسح رمز GitHub")
+                        }
+                        className="btn-secondary text-rose-400"
+                      >
+                        مسح
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex justify-between pt-1">
+                  <button
+                    onClick={() => {
+                      setUpdateRepo("khalilkorichi/OvermindStudio");
+                      patchSettings(
+                        { update_repo: "khalilkorichi/OvermindStudio", clear_github_token: true },
+                        "تمت استعادة المستودع الرسمي الافتراضي"
+                      );
+                    }}
+                    className="btn-secondary text-xs"
+                  >
+                    استعادة المستودع الرسمي
+                  </button>
+                  <button onClick={handleSaveUpdateConfig} className="btn-primary text-xs">
+                    حفظ التخصيص
+                  </button>
+                </div>
+              </div>
+            </details>
           </div>
         </div>
       )}

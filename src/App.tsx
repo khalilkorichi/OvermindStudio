@@ -62,12 +62,12 @@ const DEFAULT_SETTINGS: PublicSettings = {
   safe_delete_default: true,
   auto_check_updates: true,
   auto_backup_before_update: true,
-  update_repo: "",
+  update_repo: "khalilkorichi/OvermindStudio",
   has_github_token: false,
   github_token_masked: "",
   last_update_check: "",
   data_dir: "",
-  app_version: "1.1.0",
+  app_version: "1.2.0",
 };
 
 function applyVisualSettings(theme: ThemeMode, accent: AccentColor, scale: UiScale) {
@@ -122,7 +122,7 @@ export const App: React.FC = () => {
 
   // Automatic silent background update check on startup + every 4 hours
   useEffect(() => {
-    if (!settings.auto_check_updates || !settings.update_repo.trim()) return;
+    if (!settings.auto_check_updates) return;
 
     const runSilentCheck = () => {
       api
@@ -136,13 +136,13 @@ export const App: React.FC = () => {
         .catch(() => {});
     };
 
-    const initTimer = setTimeout(runSilentCheck, 3000);
+    const initTimer = setTimeout(runSilentCheck, 2500);
     const interval = setInterval(runSilentCheck, 4 * 60 * 60 * 1000);
     return () => {
       clearTimeout(initTimer);
       clearInterval(interval);
     };
-  }, [settings.auto_check_updates, settings.update_repo]);
+  }, [settings.auto_check_updates]);
 
   const handleQuickThemeChange = (mode: ThemeMode) => {
     const next = { ...settings, theme: mode };

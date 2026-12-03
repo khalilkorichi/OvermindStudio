@@ -16,6 +16,18 @@ use super::backup;
 use super::media::format_bytes;
 use super::store::{AppStore, SettingsPatch};
 
+pub const OFFICIAL_UPDATE_REPO: &str = "khalilkorichi/OvermindStudio";
+
+/// Cleans up leftover `.exe.bak` binary from a previously completed safe update.
+pub fn cleanup_old_update_artifacts() {
+    if let Ok(cur) = std::env::current_exe() {
+        let bak = cur.with_extension("exe.bak");
+        if bak.exists() {
+            let _ = fs::remove_file(bak);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateCheckResult {
     pub current_version: String,
@@ -89,7 +101,7 @@ fn normalize_github_repo(input: &str) -> Option<String> {
 }
 
 fn extract_sha256_from_notes(notes: &str) -> Option<String> {
-    let re = regex::Regex::new(r"(?i)sha256[:\s]+([a-f0-9]{64})").ok()?;
+    let re = regex::Regex::new(r#"(?i)sha-?256[:\s`"'*=]+([a-f0-9]{64})"#).ok()?;
     re.captures(notes).map(|c| c[1].to_lowercase())
 }
 
@@ -101,14 +113,15 @@ pub async fn check_for_updates(
     let raw_repo = repo_override
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or(saved_repo);
-
-    if raw_repo.is_empty() {
-        return Err(
-            "لم يتم تحديد مستودع التحديثات بعد. أدخل اسم مستودع GitHub (مثل: user/OvermindStudio) في الإعدادات."
-                .to_string(),
-        );
-    }
+        .or_else(|| {
+            let s = saved_repo.trim().to_string();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        })
+        .unwrap_or_else(|| OFFICIAL_UPDATE_REPO.to_string());
 
     let current_version = env!("CARGO_PKG_VERSION").to_string();
 
@@ -469,4 +482,59 @@ where
     }
 
     Ok(backup_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_semver_comparison() {
+        assert!(is_newer("1.2.0", "1.1.0"));
+        assert!(is_newer("v2.0.0", "1.9.9"));
+        assert!(is_newer("1.2.1", "1.2.0"));
+        assert!(!is_newer("1.2.0", "1.2.0"));
+        assert!(!is_newer("1.1.9", "1.2.0"));
+    }
+
+    #[test]
+    fn test_sha256_extraction_from_markdown() {
+        let hash = "a".repeat(64);
+        let md = format!("### Release v1.2.0\n- SHA256: `{hash}`\n");
+        assert_eq!(extract_sha256_from_notes(&md), Some(hash.clone()));
+
+        let plain = format!("SHA-256: {hash}");
+        assert_eq!(extract_sha256_from_notes(&plain), Some(hash));
+    }
+
+    #[test]
+    fn test_normalize_github_repo() {
+        assert_eq!(
+            normalize_github_repo("khalilkorichi/OvermindStudio"),
+            Some("khalilkorichi/OvermindStudio".to_string())
+        );
+        assert_eq!(
+            normalize_github_repo("https://github.com/khalilkorichi/OvermindStudio.git"),
+            Some("khalilkorichi/OvermindStudio".to_string())
+        );
+        assert_eq!(normalize_github_repo("H:\\LocalReleases"), None);
+    }
+
+    #[test]
+    fn test_pe_and_sha256_verification() {
+        let tmp_dir = std::env::temp_dir().join("overmind_updater_test");
+        let _ = fs::create_dir_all(&tmp_dir);
+        let bad_file = tmp_dir.join("bad.exe");
+        fs::write(&bad_file, b"<html>404</html>").unwrap();
+        assert!(verify_pe_and_sha256(&bad_file, None).is_err());
+
+        let good_file = tmp_dir.join("good.exe");
+        let bytes = b"MZ\x90\x00test_pe_payload";
+        fs::write(&good_file, bytes).unwrap();
+        let expected = format!("{:x}", Sha256::digest(bytes));
+        assert!(verify_pe_and_sha256(&good_file, Some(&expected)).is_ok());
+        assert!(verify_pe_and_sha256(&good_file, Some(&"0".repeat(64))).is_err());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
 }

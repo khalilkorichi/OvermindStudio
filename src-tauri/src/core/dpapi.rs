@@ -113,3 +113,18 @@ pub fn protect_secret(plain: &str) -> Result<String, String> {
 pub fn unprotect_secret(stored: &str) -> Result<String, String> {
     Ok(stored.strip_prefix(PREFIX).unwrap_or(stored).to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_dpapi_roundtrip() {
+        let secret = "AIzaSyTestSecretKey_1234567890";
+        let enc = protect_secret(secret).expect("DPAPI protect failed");
+        assert!(enc.starts_with("dpapi:"));
+        assert_ne!(enc, secret);
+        let dec = unprotect_secret(&enc).expect("DPAPI unprotect failed");
+        assert_eq!(dec, secret);
+    }
+}
