@@ -21,6 +21,8 @@ import type {
   TempFolderItem,
   TemplateInfo,
   TemplatePreview,
+  UndoExecutionResult,
+  UndoSessionSummary,
   UpdateCheckResult,
 } from "./types";
 
@@ -126,6 +128,10 @@ export const api = {
     invoke<MigrationPlan>("analyze_organizer_with_ai", { plan }),
   executeOrganizerPlan: (plan: MigrationPlan) =>
     invoke<MigrationExecutionResult>("execute_organizer_plan", { plan }),
+  getLatestUndoSession: (sourceRoot: string) =>
+    invoke<UndoSessionSummary | null>("get_latest_undo_session", { sourceRoot }),
+  undoOrganizerMigration: (sessionId: string) =>
+    invoke<UndoExecutionResult>("undo_organizer_migration", { sessionId }),
   runPostMigrationAction: (sourceRoot: string, action: "KEEP" | "ARCHIVE" | "RECYCLE") =>
     invoke<string>("run_post_migration_action", { sourceRoot, action }),
   testGeminiApi: (apiKeyOverride?: string, modelOverride?: string) =>

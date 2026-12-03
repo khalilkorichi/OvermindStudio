@@ -251,6 +251,7 @@ export interface MigrationPlan {
   source_root: string;
   target_root: string;
   global_mode: "COPY" | "MOVE";
+  cleanup_empty_dirs: boolean;
   ai_summary: string;
   precreated_folders: string[];
   items: PlannedFileMove[];
@@ -264,12 +265,33 @@ export interface MigrationProgressPayload {
 }
 
 export interface MigrationExecutionResult {
+  session_id: string;
   target_root: string;
   source_root: string;
+  is_in_place: boolean;
   succeeded: number;
+  unchanged: number;
   skipped: number;
   failed: number;
+  cleaned_empty_dirs: number;
+  can_undo: boolean;
   log_path: string;
+  errors: string[];
+}
+
+export interface UndoSessionSummary {
+  session_id: string;
+  client_name: string;
+  source_root: string;
+  created_at: string;
+  moved_count: number;
+}
+
+export interface UndoExecutionResult {
+  session_id: string;
+  restored_count: number;
+  failed_count: number;
+  cleaned_new_dirs: number;
   errors: string[];
 }
 

@@ -67,7 +67,7 @@ const DEFAULT_SETTINGS: PublicSettings = {
   github_token_masked: "",
   last_update_check: "",
   data_dir: "",
-  app_version: "1.3.0",
+  app_version: "1.4.0",
 };
 
 function applyVisualSettings(theme: ThemeMode, accent: AccentColor, scale: UiScale) {

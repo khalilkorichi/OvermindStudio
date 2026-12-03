@@ -3,16 +3,18 @@ use regex::Regex;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use uuid::Uuid;
 use walkdir::WalkDir;
 
 use super::client_manager::{
     month_folder_name, sanitize_windows_name, BRAND_ASSETS_SUBFOLDERS, MONTH_WORKFLOW_SUBFOLDERS,
 };
 use super::media::format_bytes;
+use super::store::{normalize_path_key, AppStore};
 
 pub const AVAILABLE_GEMINI_MODELS: &[&str] = &[
     "gemini-2.5-flash",
@@ -20,6 +22,10 @@ pub const AVAILABLE_GEMINI_MODELS: &[&str] = &[
     "gemini-2.5-pro",
     "gemini-2.0-flash",
 ];
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScannedFile {
@@ -55,8 +61,8 @@ pub struct PlannedFileMove {
     pub size_bytes: u64,
     pub size_human: String,
     pub is_image: bool,
-    pub target_rel_folder: String, // e.g., "_Brand_Assets\\01_Logos" or "2026\\03_March\\01_Sources_PSD"
-    pub action: String,            // "COPY" | "MOVE" | "SKIP"
+    pub target_rel_folder: String,
+    pub action: String, // "MOVE" | "COPY" | "SKIP"
     pub semantic_meaning: String,
     pub user_modified: bool,
 }
@@ -66,7 +72,9 @@ pub struct MigrationPlan {
     pub client_name: String,
     pub source_root: String,
     pub target_root: String,
-    pub global_mode: String, // "COPY" | "MOVE"
+    pub global_mode: String, // "MOVE" (In-Place default) | "COPY" (_Organized)
+    #[serde(default = "default_true")]
+    pub cleanup_empty_dirs: bool,
     pub ai_summary: String,
     pub precreated_folders: Vec<String>,
     pub items: Vec<PlannedFileMove>,
@@ -82,12 +90,55 @@ pub struct MigrationProgressPayload {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MigrationExecutionResult {
+    pub session_id: String,
     pub target_root: String,
     pub source_root: String,
+    pub is_in_place: bool,
     pub succeeded: usize,
+    pub unchanged: usize,
     pub skipped: usize,
     pub failed: usize,
+    pub cleaned_empty_dirs: usize,
+    pub can_undo: bool,
     pub log_path: String,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UndoMoveEntry {
+    pub source: String,
+    pub target: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MigrationUndoSession {
+    pub session_id: String,
+    pub client_name: String,
+    pub source_root: String,
+    pub target_root: String,
+    pub mode: String,
+    pub created_at: String,
+    pub undone: bool,
+    pub moves: Vec<UndoMoveEntry>,
+    pub created_dirs: Vec<String>,
+    pub removed_empty_dirs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UndoSessionSummary {
+    pub session_id: String,
+    pub client_name: String,
+    pub source_root: String,
+    pub created_at: String,
+    pub moved_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UndoExecutionResult {
+    pub session_id: String,
+    pub restored_count: usize,
+    pub failed_count: usize,
+    pub cleaned_new_dirs: usize,
     pub errors: Vec<String>,
 }
 
@@ -209,7 +260,10 @@ fn scan_single_client_dir(root: &Path) -> ScannedClientFolder {
     }
 }
 
-pub fn scan_organizer_directory(dir_path: &str, mode: &str) -> Result<Vec<ScannedClientFolder>, String> {
+pub fn scan_organizer_directory(
+    dir_path: &str,
+    mode: &str,
+) -> Result<Vec<ScannedClientFolder>, String> {
     let root = Path::new(dir_path);
     if !root.exists() || !root.is_dir() {
         return Err("المجلد المحدد غير موجود".to_string());
@@ -241,7 +295,6 @@ fn heuristic_category(file: &ScannedFile) -> (String, String) {
     let lower_name = file.filename.to_lowercase();
     let ext = file.extension.as_str();
 
-    // Brand assets detection
     if lower_name.contains("logo") || lower_path.contains("logo") || lower_name.contains("شعار") {
         return (
             "_Brand_Assets\\01_Logos".to_string(),
@@ -252,7 +305,10 @@ fn heuristic_category(file: &ScannedFile) -> (String, String) {
         || lower_path.contains("font")
         || lower_path.contains("خطوط")
     {
-        return ("_Brand_Assets\\02_Fonts".to_string(), "ملف خط للعميل".to_string());
+        return (
+            "_Brand_Assets\\02_Fonts".to_string(),
+            "ملف خط للعميل".to_string(),
+        );
     }
     if lower_name.contains("guideline")
         || lower_name.contains("brandbook")
@@ -272,16 +328,30 @@ fn heuristic_category(file: &ScannedFile) -> (String, String) {
         );
     }
 
-    let ym_prefix = format!("{}\\{}", file.detected_year, month_folder_name(file.detected_month));
+    let ym_prefix = format!(
+        "{}\\{}",
+        file.detected_year,
+        month_folder_name(file.detected_month)
+    );
 
-    if lower_name.contains("temp") || lower_name.contains("tmp") || lower_name.contains("backup") || ext == "tmp" {
+    if lower_name.contains("temp")
+        || lower_name.contains("tmp")
+        || lower_name.contains("backup")
+        || ext == "tmp"
+    {
         return (format!("{ym_prefix}\\_TEMP"), "ملف مؤقت".to_string());
     }
     if matches!(ext, "psd" | "psb") {
-        return (format!("{ym_prefix}\\01_Sources_PSD"), "ملف مصدر فوتوشوب".to_string());
+        return (
+            format!("{ym_prefix}\\01_Sources_PSD"),
+            "ملف مصدر فوتوشوب".to_string(),
+        );
     }
     if matches!(ext, "ai" | "eps" | "svg" | "cdr") {
-        return (format!("{ym_prefix}\\01_Sources_AI"), "ملف مصدر فيكتور".to_string());
+        return (
+            format!("{ym_prefix}\\01_Sources_AI"),
+            "ملف مصدر فيكتور".to_string(),
+        );
     }
     if lower_name.contains("final")
         || lower_name.contains("approved")
@@ -289,7 +359,10 @@ fn heuristic_category(file: &ScannedFile) -> (String, String) {
         || lower_name.contains("نهائي")
         || lower_path.contains("03_approved")
     {
-        return (format!("{ym_prefix}\\03_Approved"), "تصميم معتمد نهائي".to_string());
+        return (
+            format!("{ym_prefix}\\03_Approved"),
+            "تصميم معتمد نهائي".to_string(),
+        );
     }
     if lower_name.contains("review")
         || lower_name.contains("preview")
@@ -297,19 +370,27 @@ fn heuristic_category(file: &ScannedFile) -> (String, String) {
         || lower_path.contains("02_in_review")
         || matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "mp4" | "mov")
     {
-        return (format!("{ym_prefix}\\02_In_Review"), "مخرجات للمراجعة".to_string());
+        return (
+            format!("{ym_prefix}\\02_In_Review"),
+            "مخرجات للمراجعة".to_string(),
+        );
     }
 
-    (format!("{ym_prefix}\\00_Resources"), "مواد ومصادر خام".to_string())
+    (
+        format!("{ym_prefix}\\00_Resources"),
+        "مواد ومصادر خام".to_string(),
+    )
 }
 
 pub fn build_heuristic_plan(client: &ScannedClientFolder, global_mode: &str) -> MigrationPlan {
-    let mode = if global_mode.eq_ignore_ascii_case("MOVE") {
-        "MOVE"
+    // Default mode is fast In-Place MOVE; COPY -> _Organized is secondary
+    let is_copy = global_mode.eq_ignore_ascii_case("COPY");
+    let mode = if is_copy { "COPY" } else { "MOVE" };
+    let target_root = if is_copy {
+        format!("{}_Organized", client.folder_path.trim_end_matches('\\'))
     } else {
-        "COPY"
+        client.folder_path.clone()
     };
-    let target_root = format!("{}_Organized", client.folder_path);
 
     let mut folder_set = BTreeSet::new();
     for sub in BRAND_ASSETS_SUBFOLDERS {
@@ -346,6 +427,7 @@ pub fn build_heuristic_plan(client: &ScannedClientFolder, global_mode: &str) -> 
         source_root: client.folder_path.clone(),
         target_root,
         global_mode: mode.to_string(),
+        cleanup_empty_dirs: !is_copy,
         ai_summary: String::new(),
         precreated_folders: folder_set.into_iter().collect(),
         items,
@@ -432,7 +514,6 @@ fn category_to_rel_folder(cat: &str, year: u32, month: u32) -> String {
     }
 }
 
-/// Batched Gemini semantic analysis — handles unlimited files in chunks of 60 and preserves manual user edits!
 pub async fn analyze_plan_with_gemini(
     api_key: &str,
     model: &str,
@@ -529,8 +610,14 @@ pub async fn analyze_plan_with_gemini(
                 }
                 let fallback_year = Local::now().year() as u32;
                 let fallback_month = Local::now().month();
-                let y = sug.target_year.filter(|&y| (2010..=2040).contains(&y)).unwrap_or(fallback_year);
-                let m = sug.target_month.filter(|&m| (1..=12).contains(&m)).unwrap_or(fallback_month);
+                let y = sug
+                    .target_year
+                    .filter(|&y| (2010..=2040).contains(&y))
+                    .unwrap_or(fallback_year);
+                let m = sug
+                    .target_month
+                    .filter(|&m| (1..=12).contains(&m))
+                    .unwrap_or(fallback_month);
 
                 let rel_folder = category_to_rel_folder(&sug.target_category, y, m);
                 folder_set.insert(rel_folder.clone());
@@ -581,19 +668,143 @@ fn non_colliding_target(target: &Path) -> PathBuf {
     target.to_path_buf()
 }
 
-pub fn execute_migration_plan<F>(
+fn same_path_ci(a: &Path, b: &Path) -> bool {
+    normalize_path_key(&a.to_string_lossy()) == normalize_path_key(&b.to_string_lossy())
+}
+
+fn is_cross_device_error(err: &std::io::Error) -> bool {
+    // Windows ERROR_NOT_SAME_DEVICE = 17, Unix EXDEV = 18
+    matches!(err.raw_os_error(), Some(17) | Some(18))
+}
+
+fn ensure_dir_tracking_created(
+    dir: &Path,
+    root: &Path,
+    created_dirs: &mut Vec<String>,
+    created_set: &mut HashSet<String>,
+) -> std::io::Result<()> {
+    if dir.exists() {
+        return Ok(());
+    }
+    // Collect missing ancestors up to root so Undo knows exactly which folders were newly created
+    let mut missing = Vec::new();
+    let mut cur = dir;
+    while !cur.exists() {
+        missing.push(cur.to_path_buf());
+        if same_path_ci(cur, root) {
+            break;
+        }
+        match cur.parent() {
+            Some(p) => cur = p,
+            None => break,
+        }
+    }
+    fs::create_dir_all(dir)?;
+    for m in missing.into_iter().rev() {
+        let key = normalize_path_key(&m.to_string_lossy());
+        if created_set.insert(key) {
+            created_dirs.push(m.to_string_lossy().to_string());
+        }
+    }
+    Ok(())
+}
+
+fn move_file_safe(src: &Path, dst: &Path) -> std::io::Result<()> {
+    match fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(e) if is_cross_device_error(&e) => {
+            fs::copy(src, dst)?;
+            fs::remove_file(src)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn cleanup_empty_dirs_bottom_up(
+    candidate_dirs: &HashSet<PathBuf>,
+    root: &Path,
+    protected_keys: &HashSet<String>,
+) -> Vec<String> {
+    let root_key = normalize_path_key(&root.to_string_lossy());
+    let mut all_candidates = HashSet::<PathBuf>::new();
+
+    for dir in candidate_dirs {
+        let mut cur = dir.as_path();
+        while let Some(parent) = cur.parent() {
+            let cur_key = normalize_path_key(&cur.to_string_lossy());
+            if cur_key == root_key || !cur_key.starts_with(&format!("{root_key}\\")) {
+                break;
+            }
+            all_candidates.insert(cur.to_path_buf());
+            cur = parent;
+        }
+    }
+
+    // Sort deepest first (bottom-up)
+    let mut sorted: Vec<PathBuf> = all_candidates.into_iter().collect();
+    sorted.sort_by(|a, b| {
+        b.components()
+            .count()
+            .cmp(&a.components().count())
+            .then_with(|| b.as_os_str().len().cmp(&a.as_os_str().len()))
+    });
+
+    let mut removed = Vec::new();
+    for dir in sorted {
+        let key = normalize_path_key(&dir.to_string_lossy());
+        if protected_keys.contains(&key) || !dir.exists() {
+            continue;
+        }
+        if let Ok(mut entries) = fs::read_dir(&dir) {
+            if entries.next().is_none() && fs::remove_dir(&dir).is_ok() {
+                removed.push(dir.to_string_lossy().to_string());
+            }
+        }
+    }
+    removed
+}
+
+fn save_undo_session(undo_dir: &Path, session: &MigrationUndoSession) -> Result<(), String> {
+    fs::create_dir_all(undo_dir).map_err(|e| format!("فشل إنشاء مجلد التراجع: {e}"))?;
+    let path = undo_dir.join(format!("{}.json", session.session_id));
+    let tmp = path.with_extension("json.tmp");
+    let json = serde_json::to_string_pretty(session)
+        .map_err(|e| format!("فشل تسلسل سجل التراجع: {e}"))?;
+    fs::write(&tmp, json).map_err(|e| format!("فشل كتابة سجل التراجع: {e}"))?;
+    fs::rename(&tmp, &path).map_err(|e| format!("فشل حفظ سجل التراجع: {e}"))?;
+    Ok(())
+}
+
+pub fn execute_migration_plan_with_undo<F>(
+    undo_dir: &Path,
+    store: Option<&AppStore>,
     plan: &MigrationPlan,
     mut on_progress: F,
 ) -> Result<MigrationExecutionResult, String>
 where
     F: FnMut(MigrationProgressPayload),
 {
+    let source_root = Path::new(&plan.source_root);
     let target_root = Path::new(&plan.target_root);
+    let is_in_place = same_path_ci(source_root, target_root);
+
     fs::create_dir_all(target_root)
         .map_err(|e| format!("فشل إنشاء مجلد الوجهة {}: {e}", plan.target_root))?;
 
-    for rel in &plan.precreated_folders {
-        let _ = fs::create_dir_all(target_root.join(rel));
+    let mut created_dirs = Vec::new();
+    let mut created_dirs_set = HashSet::new();
+
+    // In COPY mode, pre-create the full template skeleton; in In-Place MOVE mode,
+    // create directories on-demand so we never litter the client's live folder with empty folders.
+    if !is_in_place {
+        for rel in &plan.precreated_folders {
+            let _ = ensure_dir_tracking_created(
+                &target_root.join(rel),
+                target_root,
+                &mut created_dirs,
+                &mut created_dirs_set,
+            );
+        }
     }
 
     let log_path = target_root.join("_migration_log.json");
@@ -603,11 +814,23 @@ where
         .open(&log_path)
         .ok();
 
+    let session_id = format!(
+        "mig_{}_{}",
+        Utc::now().format("%Y%m%d_%H%M%S"),
+        &Uuid::new_v4().to_string()[..6]
+    );
+
     let total = plan.items.len().max(1);
     let mut succeeded = 0usize;
+    let mut unchanged = 0usize;
     let mut skipped = 0usize;
     let mut failed = 0usize;
     let mut errors = Vec::new();
+
+    let mut undo_moves = Vec::new();
+    let mut store_path_updates = Vec::new();
+    let mut candidate_cleanup_dirs = HashSet::<PathBuf>::new();
+    let mut protected_target_dirs = HashSet::<String>::new();
 
     for (idx, item) in plan.items.iter().enumerate() {
         let percent = (((idx + 1) as f64 / total as f64) * 100.0).round() as u8;
@@ -624,11 +847,21 @@ where
         }
 
         let src = Path::new(&item.source_path);
-        let dst_dir = target_root.join(&item.target_rel_folder);
-        if let Err(e) = fs::create_dir_all(&dst_dir) {
+        if !src.exists() {
             failed += 1;
-            errors.push(format!("{}: {e}", item.filename));
+            errors.push(format!("{}: الملف المصدر غير موجود", item.filename));
             continue;
+        }
+
+        let dst_dir = target_root.join(&item.target_rel_folder);
+        // Protect destination directory and its ancestors from empty-folder cleanup
+        let mut prot_cur = dst_dir.as_path();
+        while !same_path_ci(prot_cur, target_root) {
+            protected_target_dirs.insert(normalize_path_key(&prot_cur.to_string_lossy()));
+            match prot_cur.parent() {
+                Some(p) => prot_cur = p,
+                None => break,
+            }
         }
 
         let safe_name = sanitize_windows_name(&item.clean_name);
@@ -637,13 +870,54 @@ where
         } else {
             safe_name
         };
-        let dst = non_colliding_target(&dst_dir.join(final_name));
+        let raw_dst = dst_dir.join(&final_name);
 
-        let op_res = if item.action.eq_ignore_ascii_case("MOVE") {
-            fs::rename(src, &dst).or_else(|_| {
-                fs::copy(src, &dst)?;
-                fs::remove_file(src)
-            })
+        // Guard 1: Check if file is already in exact target path (case-insensitive on Windows)
+        if same_path_ci(src, &raw_dst) {
+            let exact_same_name = src.file_name() == raw_dst.file_name();
+            if exact_same_name {
+                unchanged += 1;
+                continue;
+            }
+            // Case-only rename in same directory: two-step rename via temporary sibling
+            if item.action.eq_ignore_ascii_case("MOVE") {
+                let tmp = dst_dir.join(format!("._case_{}_{}", &Uuid::new_v4().to_string()[..6], final_name));
+                match fs::rename(src, &tmp).and_then(|_| fs::rename(&tmp, &raw_dst)) {
+                    Ok(_) => {
+                        succeeded += 1;
+                        let dst_str = raw_dst.to_string_lossy().to_string();
+                        undo_moves.push(UndoMoveEntry {
+                            source: item.source_path.clone(),
+                            target: dst_str.clone(),
+                        });
+                        store_path_updates.push((item.source_path.clone(), dst_str));
+                    }
+                    Err(e) => {
+                        let _ = fs::rename(&tmp, src);
+                        failed += 1;
+                        errors.push(format!("{}: {e}", item.filename));
+                    }
+                }
+                continue;
+            }
+        }
+
+        if let Err(e) = ensure_dir_tracking_created(
+            &dst_dir,
+            target_root,
+            &mut created_dirs,
+            &mut created_dirs_set,
+        ) {
+            failed += 1;
+            errors.push(format!("{}: {e}", item.filename));
+            continue;
+        }
+
+        let dst = non_colliding_target(&raw_dst);
+        let is_move = item.action.eq_ignore_ascii_case("MOVE");
+
+        let op_res = if is_move {
+            move_file_safe(src, &dst)
         } else {
             fs::copy(src, &dst).map(|_| ())
         };
@@ -651,11 +925,29 @@ where
         let (status, err_str) = match op_res {
             Ok(_) => {
                 succeeded += 1;
+                let dst_str = dst.to_string_lossy().to_string();
+                if is_move {
+                    if let Some(parent) = src.parent() {
+                        candidate_cleanup_dirs.insert(parent.to_path_buf());
+                    }
+                    undo_moves.push(UndoMoveEntry {
+                        source: item.source_path.clone(),
+                        target: dst_str.clone(),
+                    });
+                    store_path_updates.push((item.source_path.clone(), dst_str));
+                }
                 ("SUCCESS", String::new())
             }
             Err(e) => {
                 failed += 1;
-                let msg = format!("{}: {e}", item.filename);
+                let reason = if matches!(e.raw_os_error(), Some(32) | Some(33))
+                    || e.kind() == std::io::ErrorKind::PermissionDenied
+                {
+                    format!("الملف مفتوح أو مقفل ببرنامج آخر ({e})")
+                } else {
+                    e.to_string()
+                };
+                let msg = format!("{}: {reason}", item.filename);
                 errors.push(msg.clone());
                 ("FAILED", msg)
             }
@@ -663,6 +955,7 @@ where
 
         if let Some(lf) = log_file.as_mut() {
             let entry = json!({
+                "session_id": session_id,
                 "timestamp": Utc::now().to_rfc3339(),
                 "action": item.action,
                 "source": item.source_path,
@@ -674,13 +967,208 @@ where
         }
     }
 
+    // Bottom-up cleanup of strictly empty legacy directories in In-Place MOVE mode
+    let removed_empty_dirs = if is_in_place && plan.cleanup_empty_dirs && !candidate_cleanup_dirs.is_empty() {
+        cleanup_empty_dirs_bottom_up(&candidate_cleanup_dirs, source_root, &protected_target_dirs)
+    } else {
+        Vec::new()
+    };
+
+    // Sync moved file paths in AppStore (favorites, recents, design_tags)
+    if let Some(st) = store {
+        if !store_path_updates.is_empty() {
+            let _ = st.sync_moved_file_paths(&store_path_updates);
+        }
+    }
+
+    // Persist Undo journal when any MOVE operations occurred
+    let can_undo = !undo_moves.is_empty();
+    if can_undo {
+        let session = MigrationUndoSession {
+            session_id: session_id.clone(),
+            client_name: plan.client_name.clone(),
+            source_root: plan.source_root.clone(),
+            target_root: plan.target_root.clone(),
+            mode: plan.global_mode.clone(),
+            created_at: Utc::now().to_rfc3339(),
+            undone: false,
+            moves: undo_moves,
+            created_dirs,
+            removed_empty_dirs: removed_empty_dirs.clone(),
+        };
+        let _ = save_undo_session(undo_dir, &session);
+    }
+
     Ok(MigrationExecutionResult {
+        session_id,
         target_root: plan.target_root.clone(),
         source_root: plan.source_root.clone(),
+        is_in_place,
         succeeded,
+        unchanged,
         skipped,
         failed,
+        cleaned_empty_dirs: removed_empty_dirs.len(),
+        can_undo,
         log_path: log_path.to_string_lossy().to_string(),
+        errors,
+    })
+}
+
+pub fn get_latest_undo_session_for_root(
+    undo_dir: &Path,
+    source_root: &str,
+) -> Option<UndoSessionSummary> {
+    let target_key = normalize_path_key(source_root);
+    let entries = fs::read_dir(undo_dir).ok()?;
+    let mut best: Option<MigrationUndoSession> = None;
+
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(sess) = serde_json::from_str::<MigrationUndoSession>(&raw) else {
+            continue;
+        };
+        if sess.undone || sess.moves.is_empty() {
+            continue;
+        }
+        if normalize_path_key(&sess.source_root) == target_key {
+            let is_newer = best
+                .as_ref()
+                .map(|b| sess.created_at > b.created_at)
+                .unwrap_or(true);
+            if is_newer {
+                best = Some(sess);
+            }
+        }
+    }
+
+    best.map(|s| UndoSessionSummary {
+        session_id: s.session_id,
+        client_name: s.client_name,
+        source_root: s.source_root,
+        created_at: s.created_at,
+        moved_count: s.moves.len(),
+    })
+}
+
+pub fn undo_migration_session(
+    undo_dir: &Path,
+    store: Option<&AppStore>,
+    session_id: &str,
+) -> Result<UndoExecutionResult, String> {
+    let path = undo_dir.join(format!("{session_id}.json"));
+    if !path.exists() {
+        return Err("سجل التراجع غير موجود أو تم حذفه".to_string());
+    }
+    let raw = fs::read_to_string(&path).map_err(|e| format!("تعذر قراءة سجل التراجع: {e}"))?;
+    let mut session: MigrationUndoSession =
+        serde_json::from_str(&raw).map_err(|e| format!("سجل التراجع تالف: {e}"))?;
+
+    if session.undone {
+        return Err("تم التراجع عن هذه العملية مسبقاً".to_string());
+    }
+
+    // Recreate any removed legacy empty dirs first
+    for d in &session.removed_empty_dirs {
+        let _ = fs::create_dir_all(d);
+    }
+
+    let mut restored_count = 0usize;
+    let mut failed_count = 0usize;
+    let mut errors = Vec::new();
+    let mut reverse_store_updates = Vec::new();
+
+    for mv in session.moves.iter().rev() {
+        let cur_path = Path::new(&mv.target);
+        let orig_path = Path::new(&mv.source);
+
+        if !cur_path.exists() {
+            failed_count += 1;
+            errors.push(format!(
+                "الملف غير موجود في المسار الجديد (ربما نُقل يدوياً): {}",
+                mv.target
+            ));
+            continue;
+        }
+
+        if let Some(parent) = orig_path.parent() {
+            if let Err(e) = fs::create_dir_all(parent) {
+                failed_count += 1;
+                errors.push(format!("{}: {e}", mv.source));
+                continue;
+            }
+        }
+
+        let dest = if same_path_ci(cur_path, orig_path) {
+            // Case-only reversal
+            let tmp = orig_path.with_file_name(format!(
+                "._undo_{}",
+                &Uuid::new_v4().to_string()[..6]
+            ));
+            match fs::rename(cur_path, &tmp).and_then(|_| fs::rename(&tmp, orig_path)) {
+                Ok(_) => {
+                    restored_count += 1;
+                    reverse_store_updates.push((mv.target.clone(), mv.source.clone()));
+                }
+                Err(e) => {
+                    let _ = fs::rename(&tmp, cur_path);
+                    failed_count += 1;
+                    errors.push(format!("{}: {e}", mv.target));
+                }
+            }
+            continue;
+        } else {
+            non_colliding_target(orig_path)
+        };
+
+        match move_file_safe(cur_path, &dest) {
+            Ok(_) => {
+                restored_count += 1;
+                reverse_store_updates
+                    .push((mv.target.clone(), dest.to_string_lossy().to_string()));
+            }
+            Err(e) => {
+                failed_count += 1;
+                errors.push(format!("{}: {e}", mv.target));
+            }
+        }
+    }
+
+    // Remove newly created structure directories that are now completely empty (bottom-up)
+    let mut created_paths: Vec<PathBuf> = session.created_dirs.iter().map(PathBuf::from).collect();
+    created_paths.sort_by(|a, b| b.components().count().cmp(&a.components().count()));
+
+    let mut cleaned_new_dirs = 0usize;
+    for dir in created_paths {
+        if dir.exists() {
+            if let Ok(mut entries) = fs::read_dir(&dir) {
+                if entries.next().is_none() && fs::remove_dir(&dir).is_ok() {
+                    cleaned_new_dirs += 1;
+                }
+            }
+        }
+    }
+
+    if let Some(st) = store {
+        if !reverse_store_updates.is_empty() {
+            let _ = st.sync_moved_file_paths(&reverse_store_updates);
+        }
+    }
+
+    session.undone = true;
+    let _ = save_undo_session(undo_dir, &session);
+
+    Ok(UndoExecutionResult {
+        session_id: session.session_id,
+        restored_count,
+        failed_count,
+        cleaned_new_dirs,
         errors,
     })
 }
@@ -704,5 +1192,99 @@ pub fn post_migration_action(source_root: &str, action: &str) -> Result<String, 
             Ok("تم نقل المجلد الأصلي إلى سلة المحذوفات بأمان".to_string())
         }
         _ => Err("إجراء غير معروف".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_temp_test_root(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "overmind_org_test_{}_{}",
+            label,
+            &Uuid::new_v4().to_string()[..6]
+        ));
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn test_in_place_move_cleanup_and_undo_roundtrip() {
+        let root = make_temp_test_root("inplace");
+        let client_dir = root.join("AcmeClient");
+        let undo_dir = root.join("undo_sessions");
+        let old_nested = client_dir.join("Old_Random").join("SubFolder");
+        fs::create_dir_all(&old_nested).unwrap();
+
+        let logo = old_nested.join("brand_logo.png");
+        let psd = old_nested.join("campaign_2026_03.psd");
+        fs::write(&logo, b"fake_png").unwrap();
+        fs::write(&psd, b"fake_psd").unwrap();
+
+        let scanned = scan_organizer_directory(&client_dir.to_string_lossy(), "SINGLE").unwrap();
+        assert_eq!(scanned.len(), 1);
+        let plan = build_heuristic_plan(&scanned[0], "MOVE");
+        assert_eq!(plan.global_mode, "MOVE");
+        assert_eq!(plan.target_root, plan.source_root);
+        assert!(plan.cleanup_empty_dirs);
+
+        let res = execute_migration_plan_with_undo(&undo_dir, None, &plan, |_| {}).unwrap();
+        assert!(res.is_in_place);
+        assert_eq!(res.succeeded, 2);
+        assert_eq!(res.failed, 0);
+        assert!(res.can_undo);
+        assert!(res.cleaned_empty_dirs >= 2);
+        // Old nested empty directories should be cleaned up
+        assert!(!old_nested.exists());
+        assert!(!client_dir.join("Old_Random").exists());
+        // Files exist in their new organized folders inside same client_dir
+        assert!(client_dir.join("_Brand_Assets\\01_Logos\\brand_logo.png").exists());
+
+        // Re-running on already organized folder must produce unchanged=2, succeeded=0, NO _(1) duplicates!
+        let scanned2 = scan_organizer_directory(&client_dir.to_string_lossy(), "SINGLE").unwrap();
+        let plan2 = build_heuristic_plan(&scanned2[0], "MOVE");
+        let res2 = execute_migration_plan_with_undo(&undo_dir, None, &plan2, |_| {}).unwrap();
+        assert_eq!(res2.unchanged, 2);
+        assert_eq!(res2.succeeded, 0);
+        assert!(!client_dir.join("_Brand_Assets\\01_Logos\\brand_logo_(1).png").exists());
+
+        // Latest undo session should be discoverable
+        let latest = get_latest_undo_session_for_root(&undo_dir, &client_dir.to_string_lossy());
+        assert!(latest.is_some());
+        assert_eq!(latest.unwrap().session_id, res.session_id);
+
+        // Execute 1-Click Undo -> restores exact original paths & cleans up newly created empty dirs
+        let undo_res = undo_migration_session(&undo_dir, None, &res.session_id).unwrap();
+        assert_eq!(undo_res.restored_count, 2);
+        assert_eq!(undo_res.failed_count, 0);
+        assert!(logo.exists());
+        assert!(psd.exists());
+        assert!(!client_dir.join("_Brand_Assets\\01_Logos").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_copy_mode_keeps_source_intouched() {
+        let root = make_temp_test_root("copy");
+        let client_dir = root.join("BetaClient");
+        let undo_dir = root.join("undo_sessions");
+        fs::create_dir_all(&client_dir).unwrap();
+        let f = client_dir.join("poster_final.png");
+        fs::write(&f, b"img").unwrap();
+
+        let scanned = scan_organizer_directory(&client_dir.to_string_lossy(), "SINGLE").unwrap();
+        let plan = build_heuristic_plan(&scanned[0], "COPY");
+        assert_eq!(plan.global_mode, "COPY");
+        assert!(plan.target_root.ends_with("_Organized"));
+
+        let res = execute_migration_plan_with_undo(&undo_dir, None, &plan, |_| {}).unwrap();
+        assert!(!res.is_in_place);
+        assert_eq!(res.succeeded, 1);
+        assert!(f.exists()); // Original untouched!
+        assert!(Path::new(&plan.target_root).exists());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

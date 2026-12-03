@@ -16,9 +16,10 @@ use crate::core::client_manager::{
 };
 use crate::core::media::{open_in_windows_shell, reveal_in_explorer, ThumbnailCache};
 use crate::core::organizer::{
-    analyze_plan_with_gemini, build_heuristic_plan, execute_migration_plan, post_migration_action,
-    scan_organizer_directory, test_gemini_connection, MigrationExecutionResult, MigrationPlan,
-    ScannedClientFolder, AVAILABLE_GEMINI_MODELS,
+    analyze_plan_with_gemini, build_heuristic_plan, execute_migration_plan_with_undo,
+    get_latest_undo_session_for_root, post_migration_action, scan_organizer_directory,
+    test_gemini_connection, undo_migration_session, MigrationExecutionResult, MigrationPlan,
+    ScannedClientFolder, UndoExecutionResult, UndoSessionSummary, AVAILABLE_GEMINI_MODELS,
 };
 use crate::core::review_pipeline::{
     approve_batch, approve_design_file, scan_all_reviews, ApproveBatchResult, ReviewDesignItem,
@@ -457,15 +458,43 @@ pub async fn analyze_organizer_with_ai(
 #[tauri::command]
 pub async fn execute_organizer_plan(
     app: AppHandle,
+    state: State<'_, AppState>,
     plan: MigrationPlan,
 ) -> Result<MigrationExecutionResult, String> {
+    let store = state.store.clone();
     tokio::task::spawn_blocking(move || {
-        execute_migration_plan(&plan, |progress| {
-            let _ = app.emit("migration-progress", progress);
-        })
+        execute_migration_plan_with_undo(
+            store.undo_sessions_dir(),
+            Some(&store),
+            &plan,
+            |progress| {
+                let _ = app.emit("migration-progress", progress);
+            },
+        )
     })
     .await
     .map_err(|e| format!("Migration execution error: {e}"))?
+}
+
+#[tauri::command]
+pub fn get_latest_undo_session(
+    state: State<'_, AppState>,
+    source_root: String,
+) -> Option<UndoSessionSummary> {
+    get_latest_undo_session_for_root(state.store.undo_sessions_dir(), &source_root)
+}
+
+#[tauri::command]
+pub async fn undo_organizer_migration(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<UndoExecutionResult, String> {
+    let store = state.store.clone();
+    tokio::task::spawn_blocking(move || {
+        undo_migration_session(store.undo_sessions_dir(), Some(&store), &session_id)
+    })
+    .await
+    .map_err(|e| format!("Undo execution error: {e}"))?
 }
 
 #[tauri::command]

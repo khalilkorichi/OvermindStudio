@@ -185,6 +185,7 @@ pub struct AppStore {
     data_path: PathBuf,
     templates_dir: PathBuf,
     backups_dir: PathBuf,
+    undo_sessions_dir: PathBuf,
     data: RwLock<AppData>,
 }
 
@@ -247,6 +248,10 @@ impl AppStore {
         fs::create_dir_all(&backups_dir)
             .map_err(|e| format!("Failed to create backups directory: {e}"))?;
 
+        let undo_sessions_dir = base_dir.join("undo_sessions");
+        fs::create_dir_all(&undo_sessions_dir)
+            .map_err(|e| format!("Failed to create undo_sessions directory: {e}"))?;
+
         let data_path = base_dir.join("app_data.json");
 
         let mut data = if data_path.exists() {
@@ -269,6 +274,7 @@ impl AppStore {
             data_path,
             templates_dir,
             backups_dir,
+            undo_sessions_dir,
             data: RwLock::new(data),
         })
     }
@@ -287,6 +293,57 @@ impl AppStore {
 
     pub fn backups_dir(&self) -> &Path {
         &self.backups_dir
+    }
+
+    pub fn undo_sessions_dir(&self) -> &Path {
+        &self.undo_sessions_dir
+    }
+
+    pub fn sync_moved_file_paths(&self, moves: &[(String, String)]) -> Result<usize, String> {
+        if moves.is_empty() {
+            return Ok(0);
+        }
+        let mut map = HashMap::<String, String>::with_capacity(moves.len());
+        for (old_p, new_p) in moves {
+            map.insert(normalize_path_key(old_p), clean_windows_path(new_p));
+        }
+
+        let mut data = self.data.write();
+        let mut updated = 0usize;
+
+        for f in &mut data.favorites {
+            let k = normalize_path_key(&f.path);
+            if let Some(new_p) = map.get(&k) {
+                f.path = new_p.clone();
+                if let Some(fname) = Path::new(new_p).file_name().and_then(|n| n.to_str()) {
+                    f.title = fname.to_string();
+                }
+                updated += 1;
+            }
+        }
+
+        for r in &mut data.recents {
+            let k = normalize_path_key(&r.path);
+            if let Some(new_p) = map.get(&k) {
+                r.path = new_p.clone();
+                updated += 1;
+            }
+        }
+
+        let old_tags = std::mem::take(&mut data.design_tags);
+        for (k, v) in old_tags {
+            if let Some(new_p) = map.get(&k) {
+                data.design_tags.insert(normalize_path_key(new_p), v);
+                updated += 1;
+            } else {
+                data.design_tags.insert(k, v);
+            }
+        }
+
+        if updated > 0 {
+            self.save_locked(&data)?;
+        }
+        Ok(updated)
     }
 
     pub fn reload_from_disk(&self) -> Result<(), String> {

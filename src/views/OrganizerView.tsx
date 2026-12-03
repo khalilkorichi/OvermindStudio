@@ -20,6 +20,10 @@ import {
   Network,
   ExternalLink,
   X,
+  RotateCcw,
+  Zap,
+  Copy,
+  AlertTriangle,
 } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "../api";
@@ -29,6 +33,7 @@ import type {
   MigrationProgressPayload,
   PlannedFileMove,
   ScannedClientFolder,
+  UndoSessionSummary,
 } from "../types";
 import { Modal } from "../components/Modal";
 import { Pagination } from "../components/Pagination";
@@ -44,7 +49,8 @@ export const OrganizerView: React.FC<{
   const [scannedClients, setScannedClients] = useState<ScannedClientFolder[]>([]);
   const [activeClient, setActiveClient] = useState<ScannedClientFolder | null>(null);
   const [plan, setPlan] = useState<MigrationPlan | null>(null);
-  const [globalMode, setGlobalMode] = useState<"COPY" | "MOVE">("COPY");
+  // Default: fast In-Place MOVE; COPY -> _Organized is secondary
+  const [globalMode, setGlobalMode] = useState<"COPY" | "MOVE">("MOVE");
   const [viewMode, setViewMode] = useState<"mindmap" | "explorer" | "tree">("mindmap");
   const [currentFolder, setCurrentFolder] = useState<string>("__ALL__");
   const [query, setQuery] = useState("");
@@ -54,6 +60,8 @@ export const OrganizerView: React.FC<{
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [clipboardIds, setClipboardIds] = useState<string[]>([]);
   const [previewItem, setPreviewItem] = useState<PlannedFileMove | null>(null);
+  const [undoSession, setUndoSession] = useState<UndoSessionSummary | null>(null);
+  const [undoing, setUndoing] = useState(false);
 
   const [scanning, setScanning] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
@@ -118,6 +126,30 @@ export const OrganizerView: React.FC<{
     }
   };
 
+  const refreshUndoSession = async (sourceRoot: string) => {
+    try {
+      const latest = await api.getLatestUndoSession(sourceRoot);
+      setUndoSession(latest);
+    } catch {
+      setUndoSession(null);
+    }
+  };
+
+  const rescanActiveClient = async (folderPath: string, mode: "COPY" | "MOVE") => {
+    try {
+      const list = await api.scanOrganizerPath(folderPath, "SINGLE");
+      if (list.length > 0) {
+        const fresh = list[0];
+        setActiveClient(fresh);
+        setScannedClients((prev) =>
+          prev.map((c) => (c.folder_path === fresh.folder_path ? fresh : c))
+        );
+        const built = await api.buildOrganizerPlan(fresh, mode);
+        setPlan(built);
+      }
+    } catch {}
+  };
+
   const selectClient = async (client: ScannedClientFolder, mode: "COPY" | "MOVE") => {
     setActiveClient(client);
     setSelectedIds(new Set());
@@ -127,14 +159,19 @@ export const OrganizerView: React.FC<{
     setPage(1);
     const built = await api.buildOrganizerPlan(client, mode);
     setPlan(built);
+    refreshUndoSession(client.folder_path);
   };
 
   const handleModeSwitch = (mode: "COPY" | "MOVE") => {
     setGlobalMode(mode);
     if (!plan) return;
+    const cleanSource = plan.source_root.replace(/\\+$/, "");
+    const nextTarget = mode === "COPY" ? `${cleanSource}_Organized` : plan.source_root;
     setPlan({
       ...plan,
       global_mode: mode,
+      target_root: nextTarget,
+      cleanup_empty_dirs: mode === "MOVE",
       items: plan.items.map((it) => (it.action === "SKIP" ? it : { ...it, action: mode })),
     });
   };
@@ -161,14 +198,40 @@ export const OrganizerView: React.FC<{
       const res = await api.executeOrganizerPlan(plan);
       setPostResult(res);
       onNotify(
-        `تم تنظيم ${res.succeeded} ملف بنجاح${res.failed ? ` (فشل ${res.failed})` : ""}`,
+        res.is_in_place
+          ? `تم التنظيم المباشر لـ ${res.succeeded} ملف${res.cleaned_empty_dirs ? ` وتنظيف ${res.cleaned_empty_dirs} مجلد فارغ` : ""}${res.failed ? ` (فشل ${res.failed})` : ""}`
+          : `تم نسخ وتنظيم ${res.succeeded} ملف بنجاح${res.failed ? ` (فشل ${res.failed})` : ""}`,
         res.failed ? "warning" : "success"
       );
+      await refreshUndoSession(plan.source_root);
+      if (res.is_in_place) {
+        await rescanActiveClient(plan.source_root, globalMode);
+      }
     } catch (e) {
       onNotify(`فشل التنفيذ: ${e}`, "error");
     } finally {
       setExecuting(false);
       setProgress(null);
+    }
+  };
+
+  const handleUndoMigration = async (sessionId: string) => {
+    setUndoing(true);
+    try {
+      const res = await api.undoOrganizerMigration(sessionId);
+      setPostResult(null);
+      onNotify(
+        `تم التراجع بنجاح واستعادة ${res.restored_count} ملف إلى أماكنها الأصلية${res.cleaned_new_dirs ? ` وتنظيف ${res.cleaned_new_dirs} مجلد فارغ` : ""}`,
+        res.failed_count ? "warning" : "success"
+      );
+      if (activeClient) {
+        await refreshUndoSession(activeClient.folder_path);
+        await rescanActiveClient(activeClient.folder_path, globalMode);
+      }
+    } catch (e) {
+      onNotify(`فشل التراجع: ${e}`, "error");
+    } finally {
+      setUndoing(false);
     }
   };
 
@@ -536,28 +599,48 @@ export const OrganizerView: React.FC<{
                 <div className="card p-4 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div>
-                      <h2 className="font-bold text-base">{plan.client_name}</h2>
-                      <p className="text-xs text-[var(--text-muted)]" dir="ltr">
-                        الوجهة: {plan.target_root}
+                      <div className="flex items-center gap-2">
+                        <h2 className="font-bold text-base">{plan.client_name}</h2>
+                        {globalMode === "MOVE" ? (
+                          <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
+                            ⚡ تنظيم مباشر فوري (بدون مضاعفة المساحة)
+                          </span>
+                        ) : (
+                          <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-blue-500/15 text-blue-400 border border-blue-500/30">
+                            📋 نسخة مستقلة (_Organized)
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs text-[var(--text-muted)] mt-0.5" dir="ltr">
+                        {globalMode === "MOVE" ? "التنظيم داخل: " : "الوجهة: "}
+                        {plan.target_root}
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
-                      <div className="flex rounded-lg overflow-hidden border border-[var(--border-subtle)] text-xs">
-                        <button
-                          onClick={() => handleModeSwitch("COPY")}
-                          className={`px-3 py-1.5 font-semibold cursor-pointer ${
-                            globalMode === "COPY" ? "accent-gradient text-white" : "elevated"
-                          }`}
-                        >
-                          نسخ آمن (COPY)
-                        </button>
+                      <div className="flex rounded-xl overflow-hidden border border-[var(--border-subtle)] text-xs p-0.5 elevated">
                         <button
                           onClick={() => handleModeSwitch("MOVE")}
-                          className={`px-3 py-1.5 font-semibold cursor-pointer ${
-                            globalMode === "MOVE" ? "bg-amber-600 text-white" : "elevated"
+                          className={`px-3 py-1.5 rounded-lg font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
+                            globalMode === "MOVE"
+                              ? "accent-gradient text-white shadow-sm"
+                              : "text-[var(--text-secondary)]"
                           }`}
+                          title="نقل وتنظيم لحظي داخل نفس مجلد العميل مع إمكانية التراجع الفوري"
                         >
-                          نقل (MOVE)
+                          <Zap className="w-3.5 h-3.5" />
+                          تنظيم مباشر (افتراضي)
+                        </button>
+                        <button
+                          onClick={() => handleModeSwitch("COPY")}
+                          className={`px-3 py-1.5 rounded-lg font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
+                            globalMode === "COPY"
+                              ? "bg-blue-600 text-white shadow-sm"
+                              : "text-[var(--text-secondary)]"
+                          }`}
+                          title="إنشاء نسخة منظمة في مجلد منفصل _Organized"
+                        >
+                          <Copy className="w-3.5 h-3.5" />
+                          نسخ لمجلد منفصل
                         </button>
                       </div>
 
@@ -572,9 +655,46 @@ export const OrganizerView: React.FC<{
 
                       <button onClick={handleExecute} disabled={executing} className="btn-success">
                         <Play className="w-4 h-4" />
-                        تنفيذ خطة التنظيم ({plan.items.filter((i) => i.action !== "SKIP").length})
+                        {globalMode === "MOVE"
+                          ? `اعتماد وتنظيم مباشر (${plan.items.filter((i) => i.action !== "SKIP").length})`
+                          : `تنفيذ النسخ (${plan.items.filter((i) => i.action !== "SKIP").length})`}
                       </button>
                     </div>
+                  </div>
+
+                  {/* In-Place Empty Dir Cleanup Toggle + Persistent 1-Click Undo Bar */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--border-subtle)] text-xs">
+                    {globalMode === "MOVE" ? (
+                      <label className="flex items-center gap-2 cursor-pointer text-[var(--text-secondary)]">
+                        <input
+                          type="checkbox"
+                          checked={plan.cleanup_empty_dirs}
+                          onChange={(e) =>
+                            setPlan({ ...plan, cleanup_empty_dirs: e.target.checked })
+                          }
+                          className="accent-indigo-500 w-3.5 h-3.5"
+                        />
+                        <span>تنظيف المجلدات القديمة الفارغة تلقائياً بعد النقل</span>
+                      </label>
+                    ) : (
+                      <span className="text-[var(--text-muted)]">
+                        سيُحفظ مجلد العميل الأصلي دون تعديل ويُنسخ كل شيء إلى مجلد <code>_Organized</code>
+                      </span>
+                    )}
+
+                    {undoSession && (
+                      <button
+                        onClick={() => handleUndoMigration(undoSession.session_id)}
+                        disabled={undoing}
+                        className="btn-secondary !py-1 !px-3 text-xs !border-amber-500/50 text-amber-300"
+                        title="استعادة جميع الملفات إلى مواقعها قبل آخر عملية تنظيم فوري"
+                      >
+                        <RotateCcw className={`w-3.5 h-3.5 ${undoing ? "animate-spin" : ""}`} />
+                        {undoing
+                          ? "جاري التراجع..."
+                          : `تراجع فوري عن آخر تنظيم (${undoSession.moved_count} ملف)`}
+                      </button>
+                    )}
                   </div>
 
                   {plan.ai_summary && (
@@ -950,14 +1070,53 @@ export const OrganizerView: React.FC<{
         </div>
       </Modal>
 
-      {/* Post-Migration Modal */}
+      {/* Post-Migration Modal (Mode-Aware: In-Place Undo vs Separate Copy Options) */}
       <Modal
         open={!!postResult}
-        title="اكتمل التنظيم بنجاح 🎉"
-        subtitle={`تم تنظيم ${postResult?.succeeded ?? 0} ملف • تم تخطي ${postResult?.skipped ?? 0} • فشل ${postResult?.failed ?? 0}`}
+        title={postResult?.is_in_place ? "اكتمل التنظيم المباشر بنجاح ⚡" : "اكتمل النسخ والتنظيم بنجاح 🎉"}
+        subtitle={
+          postResult
+            ? `تم تنظيم ${postResult.succeeded} ملف • في مكانه مسبقاً ${postResult.unchanged} • متخطى ${postResult.skipped} • فشل ${postResult.failed}`
+            : ""
+        }
         onClose={() => setPostResult(null)}
       >
-        <div className="space-y-3">
+        <div className="space-y-4">
+          {postResult && (
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center text-xs">
+              <div className="elevated p-2.5 rounded-xl">
+                <div className="text-[var(--text-muted)]">تم تنظيمه</div>
+                <div className="text-lg font-bold text-emerald-400">{postResult.succeeded}</div>
+              </div>
+              <div className="elevated p-2.5 rounded-xl">
+                <div className="text-[var(--text-muted)]">في مكانه مسبقاً</div>
+                <div className="text-lg font-bold text-blue-400">{postResult.unchanged}</div>
+              </div>
+              <div className="elevated p-2.5 rounded-xl">
+                <div className="text-[var(--text-muted)]">مجلدات نُظفت</div>
+                <div className="text-lg font-bold text-indigo-400">{postResult.cleaned_empty_dirs}</div>
+              </div>
+              <div className="elevated p-2.5 rounded-xl">
+                <div className="text-[var(--text-muted)]">مقفل / فشل</div>
+                <div className="text-lg font-bold text-rose-400">{postResult.failed}</div>
+              </div>
+            </div>
+          )}
+
+          {postResult && postResult.errors.length > 0 && (
+            <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 space-y-1.5 text-xs">
+              <div className="font-bold text-rose-300 flex items-center gap-1.5">
+                <AlertTriangle className="w-4 h-4" />
+                ملفات تعذر نقلها (ربما مفتوحة ببرنامج آخر):
+              </div>
+              <ul className="list-disc pr-5 text-rose-200/90 max-h-28 overflow-y-auto space-y-0.5">
+                {postResult.errors.map((err, i) => (
+                  <li key={i}>{err}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+
           <button
             onClick={() =>
               postResult &&
@@ -968,23 +1127,44 @@ export const OrganizerView: React.FC<{
             <FolderOpen className="w-4 h-4" />
             فتح المجلد المنظم في المستكشف
           </button>
-          <div className="text-xs text-[var(--text-muted)] pt-2">
-            ماذا تريد أن تفعل بالمجلد الأصلي؟
-          </div>
-          <div className="grid grid-cols-1 gap-2">
-            <button onClick={() => handlePostAction("KEEP")} className="btn-secondary">
-              <ShieldCheck className="w-4 h-4 text-emerald-400" />
-              الإبقاء على المجلدين معاً (الأكثر أماناً)
-            </button>
-            <button onClick={() => handlePostAction("ARCHIVE")} className="btn-secondary">
-              <Archive className="w-4 h-4 text-amber-400" />
-              أرشفة المجلد الأصلي باسم _Archive
-            </button>
-            <button onClick={() => handlePostAction("RECYCLE")} className="btn-danger">
-              <Trash2 className="w-4 h-4" />
-              نقل المجلد الأصلي إلى سلة المحذوفات
-            </button>
-          </div>
+
+          {postResult?.is_in_place ? (
+            <div className="flex flex-col gap-2 pt-1">
+              {postResult.can_undo && (
+                <button
+                  onClick={() => handleUndoMigration(postResult.session_id)}
+                  disabled={undoing}
+                  className="btn-secondary w-full !border-amber-500/50 text-amber-300"
+                >
+                  <RotateCcw className={`w-4 h-4 ${undoing ? "animate-spin" : ""}`} />
+                  {undoing ? "جاري الاستعادة..." : "تراجع فوري واستعادة الهيكل القديم (Undo)"}
+                </button>
+              )}
+              <button onClick={() => setPostResult(null)} className="btn-secondary w-full">
+                إغلاق
+              </button>
+            </div>
+          ) : (
+            <>
+              <div className="text-xs text-[var(--text-muted)] pt-1">
+                ماذا تريد أن تفعل بالمجلد الأصلي؟
+              </div>
+              <div className="grid grid-cols-1 gap-2">
+                <button onClick={() => handlePostAction("KEEP")} className="btn-secondary">
+                  <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                  الإبقاء على المجلدين معاً (الأكثر أماناً)
+                </button>
+                <button onClick={() => handlePostAction("ARCHIVE")} className="btn-secondary">
+                  <Archive className="w-4 h-4 text-amber-400" />
+                  أرشفة المجلد الأصلي باسم _Archive
+                </button>
+                <button onClick={() => handlePostAction("RECYCLE")} className="btn-danger">
+                  <Trash2 className="w-4 h-4" />
+                  نقل المجلد الأصلي إلى سلة المحذوفات
+                </button>
+              </div>
+            </>
+          )}
         </div>
       </Modal>
 
