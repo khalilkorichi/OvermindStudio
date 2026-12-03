@@ -37,7 +37,8 @@ use crate::core::template_engine::{
     TemplatePreview,
 };
 use crate::core::updater::{
-    check_for_updates, download_and_prepare_update, UpdateCheckResult,
+    check_for_updates, download_and_prepare_update, take_last_update_status as consume_update_status,
+    UpdateCheckResult, UpdateResultRecord,
 };
 
 pub struct AppState {
@@ -630,14 +631,21 @@ pub async fn install_app_update(
     })
     .await?;
 
-    // Give the UI 400ms to render 100% status, then cleanly exit so the detached swapper replaces and relaunches
+    // Give the UI 450ms to render 100% status, then cleanly exit so the native Rust helper swaps & relaunches
     let app_exit = app.clone();
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(450)).await;
         app_exit.exit(0);
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        std::process::exit(0);
     });
 
     Ok(backup_id)
+}
+
+#[tauri::command]
+pub fn take_last_update_status(state: State<'_, AppState>) -> Option<UpdateResultRecord> {
+    consume_update_status(state.store.base_dir())
 }
 
 // ─── Shell & Media ─────────────────────────────────────────────────────────

@@ -9,6 +9,10 @@ use core::media::ThumbnailCache;
 use core::store::AppStore;
 use core::template_engine::seed_builtin_templates;
 
+pub fn maybe_run_updater_helper() -> Option<i32> {
+    core::updater::maybe_run_updater_helper()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let store = Arc::new(AppStore::new().expect("Failed to initialize AppStore"));
@@ -31,7 +35,12 @@ pub fn run() {
                     .or_else(|| dev_templates.exists().then_some(dev_templates));
 
                 seed_builtin_templates(src.as_deref(), store_clone.templates_dir());
-                core::updater::cleanup_old_update_artifacts();
+                let base_dir = store_clone.base_dir().to_path_buf();
+                core::updater::cleanup_old_update_artifacts(&base_dir);
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    core::updater::cleanup_old_update_artifacts(&base_dir);
+                });
                 Ok(())
             }
         })
@@ -86,6 +95,7 @@ pub fn run() {
             commands::delete_backup_by_id,
             commands::check_app_updates,
             commands::install_app_update,
+            commands::take_last_update_status,
             commands::open_path,
             commands::reveal_path,
             commands::get_thumbnail,

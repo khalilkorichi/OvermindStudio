@@ -120,6 +120,14 @@ export interface UpdateProgressPayload {
   message: string;
 }
 
+export interface UpdateResultRecord {
+  status: "success" | "failed" | string;
+  from_version: string;
+  to_version: string;
+  error: string | null;
+  timestamp: string;
+}
+
 export interface ReviewDesignItem {
   id: string;
   client_id: string;

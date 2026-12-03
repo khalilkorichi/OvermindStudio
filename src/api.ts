@@ -26,6 +26,7 @@ import type {
   UndoExecutionResult,
   UndoSessionSummary,
   UpdateCheckResult,
+  UpdateResultRecord,
 } from "./types";
 
 export const api = {
@@ -159,6 +160,8 @@ export const api = {
     invoke<UpdateCheckResult>("check_app_updates", { repoOverride }),
   installAppUpdate: (info: UpdateCheckResult) =>
     invoke<string>("install_app_update", { info }),
+  takeLastUpdateStatus: () =>
+    invoke<UpdateResultRecord | null>("take_last_update_status"),
 
   // Shell & Media
   openPath: (path: string) => invoke<void>("open_path", { path }),

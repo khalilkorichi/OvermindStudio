@@ -67,7 +67,7 @@ const DEFAULT_SETTINGS: PublicSettings = {
   github_token_masked: "",
   last_update_check: "",
   data_dir: "",
-  app_version: "1.5.1",
+  app_version: "1.5.2",
 };
 
 function applyVisualSettings(theme: ThemeMode, accent: AccentColor, scale: UiScale) {
@@ -110,7 +110,7 @@ export const App: React.FC = () => {
     applyVisualSettings(next.theme, next.accent_color, next.ui_scale);
   }, []);
 
-  // Load persisted settings on boot
+  // Load persisted settings & check post-update result on boot
   useEffect(() => {
     api
       .getSettings()
@@ -118,7 +118,22 @@ export const App: React.FC = () => {
         handleSettingsUpdated(s);
       })
       .catch(() => applyVisualSettings("dark", "indigo", "normal"));
-  }, [handleSettingsUpdated]);
+
+    api
+      .takeLastUpdateStatus()
+      .then((res) => {
+        if (!res) return;
+        if (res.status === "success") {
+          notify(`تم تحديث البرنامج بنجاح إلى الإصدار v${res.to_version} ✨`, "success");
+        } else {
+          notify(
+            `تعذر إتمام التحديث وتمت استعادة الإصدار السابق بأمان: ${res.error ?? "خطأ غير معروف"}`,
+            "warning"
+          );
+        }
+      })
+      .catch(() => {});
+  }, [handleSettingsUpdated, notify]);
 
   // Automatic silent background update check on startup + every 4 hours
   useEffect(() => {
