@@ -73,6 +73,8 @@ pub fn run() {
             commands::execute_organizer_plan,
             commands::get_latest_undo_session,
             commands::undo_organizer_migration,
+            commands::scan_organizer_leftovers,
+            commands::delete_organizer_leftovers,
             commands::run_post_migration_action,
             commands::test_gemini_api,
             commands::get_settings,

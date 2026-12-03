@@ -142,6 +142,23 @@ pub struct UndoExecutionResult {
     pub errors: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct LeftoverFolderCandidate {
+    pub folder_path: String,
+    pub relative_path: String,
+    pub is_verified_empty: bool,
+    pub remaining_real_files: usize,
+    pub os_junk_files: Vec<String>,
+    pub nested_dirs_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LeftoverCleanupResult {
+    pub deleted_count: usize,
+    pub skipped_non_empty: usize,
+    pub errors: Vec<String>,
+}
+
 const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tiff", "tif"];
 
 fn detect_month_from_text(text: &str) -> Option<u32> {
@@ -1195,6 +1212,244 @@ pub fn post_migration_action(source_root: &str, action: &str) -> Result<String, 
     }
 }
 
+const OS_JUNK_FILENAMES: &[&str] = &["thumbs.db", "desktop.ini", ".ds_store"];
+
+fn is_os_junk_file(name: &str) -> bool {
+    OS_JUNK_FILENAMES.contains(&name.to_lowercase().as_str())
+}
+
+fn is_standard_organized_top_dir(name: &str) -> bool {
+    if name.eq_ignore_ascii_case("_Brand_Assets") {
+        return true;
+    }
+    name.len() == 4 && name.chars().all(|c| c.is_ascii_digit()) && name.starts_with("20")
+}
+
+fn inspect_folder_emptiness(dir: &Path) -> (usize, Vec<String>, usize) {
+    let mut real_files = 0usize;
+    let mut junk = Vec::new();
+    let mut nested_dirs = 0usize;
+
+    for entry in WalkDir::new(dir).follow_links(false).into_iter().flatten() {
+        if entry.depth() == 0 {
+            continue;
+        }
+        if entry.file_type().is_dir() {
+            nested_dirs += 1;
+            continue;
+        }
+        if entry.file_type().is_file() {
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if is_os_junk_file(&fname) {
+                junk.push(fname);
+            } else {
+                real_files += 1;
+            }
+        }
+    }
+    (real_files, junk, nested_dirs)
+}
+
+/// Scans legacy/source directories inside `source_root` (plus any recorded move sources from the session)
+/// and verifies whether each directory is completely free of real user files before offering deletion.
+pub fn scan_leftover_empty_folders(
+    undo_dir: &Path,
+    source_root: &str,
+    session_id: Option<&str>,
+) -> Result<Vec<LeftoverFolderCandidate>, String> {
+    let root = Path::new(source_root);
+    if !root.exists() || !root.is_dir() {
+        return Err("مجلد العميل غير موجود".to_string());
+    }
+
+    let root_key = normalize_path_key(&root.to_string_lossy());
+    let mut protected_keys = HashSet::<String>::new();
+    let mut candidate_dirs = BTreeSet::<PathBuf>::new();
+
+    // Load session (if provided) to protect destination dirs and include all moved-from parent dirs
+    if let Some(sid) = session_id {
+        let sess_path = undo_dir.join(format!("{sid}.json"));
+        if let Ok(raw) = fs::read_to_string(&sess_path) {
+            if let Ok(sess) = serde_json::from_str::<MigrationUndoSession>(&raw) {
+                for mv in &sess.moves {
+                    // Protect target folders & their ancestors
+                    if let Some(mut cur) = Path::new(&mv.target).parent() {
+                        while !same_path_ci(cur, root) {
+                            protected_keys.insert(normalize_path_key(&cur.to_string_lossy()));
+                            match cur.parent() {
+                                Some(p) => cur = p,
+                                None => break,
+                            }
+                        }
+                    }
+                    // Add source parent dirs (top-most non-protected ancestor inside root)
+                    if let Some(mut cur) = Path::new(&mv.source).parent() {
+                        while !same_path_ci(cur, root) {
+                            let k = normalize_path_key(&cur.to_string_lossy());
+                            if k.starts_with(&format!("{root_key}\\")) && cur.exists() {
+                                candidate_dirs.insert(cur.to_path_buf());
+                            }
+                            match cur.parent() {
+                                Some(p) => cur = p,
+                                None => break,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Also inspect all top-level non-standard legacy folders inside `source_root`
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || is_standard_organized_top_dir(&name) {
+                continue;
+            }
+            candidate_dirs.insert(p);
+        }
+    }
+
+    // Filter out protected target folders and keep the highest empty legacy root (avoid redundant child entries when parent is already verified empty)
+    let mut raw_candidates: Vec<(PathBuf, usize, Vec<String>, usize)> = Vec::new();
+    for dir in candidate_dirs {
+        let key = normalize_path_key(&dir.to_string_lossy());
+        if key == root_key || protected_keys.contains(&key) || !dir.exists() {
+            continue;
+        }
+        let (real_files, junk, nested_dirs) = inspect_folder_emptiness(&dir);
+        raw_candidates.push((dir, real_files, junk, nested_dirs));
+    }
+
+    // Sort shallowest first so if a parent folder is already verified empty, its empty children don't clutter the list
+    raw_candidates.sort_by_key(|(p, _, _, _)| p.components().count());
+
+    let mut accepted_empty_roots: Vec<String> = Vec::new();
+    let mut results = Vec::new();
+
+    for (dir, real_files, junk, nested_dirs) in raw_candidates {
+        let dir_key = normalize_path_key(&dir.to_string_lossy());
+        let covered_by_empty_parent = accepted_empty_roots
+            .iter()
+            .any(|parent_key| dir_key.starts_with(&format!("{parent_key}\\")));
+        if covered_by_empty_parent {
+            continue;
+        }
+
+        let is_verified_empty = real_files == 0;
+        if is_verified_empty {
+            accepted_empty_roots.push(dir_key);
+        }
+
+        let rel = dir
+            .strip_prefix(root)
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| dir.to_string_lossy().to_string());
+
+        results.push(LeftoverFolderCandidate {
+            folder_path: dir.to_string_lossy().to_string(),
+            relative_path: rel,
+            is_verified_empty,
+            remaining_real_files: real_files,
+            os_junk_files: junk,
+            nested_dirs_count: nested_dirs,
+        });
+    }
+
+    // Put verified empty folders first, then protected non-empty folders
+    results.sort_by(|a, b| {
+        b.is_verified_empty
+            .cmp(&a.is_verified_empty)
+            .then_with(|| a.relative_path.cmp(&b.relative_path))
+    });
+
+    Ok(results)
+}
+
+/// Re-verifies every folder on disk right before deletion to guarantee 0 real user files are ever deleted.
+pub fn delete_verified_empty_folders(
+    undo_dir: &Path,
+    source_root: &str,
+    folder_paths: &[String],
+    use_recycle_bin: bool,
+    session_id: Option<&str>,
+) -> Result<LeftoverCleanupResult, String> {
+    let root = Path::new(source_root);
+    let root_key = normalize_path_key(&root.to_string_lossy());
+
+    // Delete deepest first in case nested folders were passed
+    let mut paths: Vec<PathBuf> = folder_paths.iter().map(PathBuf::from).collect();
+    paths.sort_by(|a, b| b.components().count().cmp(&a.components().count()));
+
+    let mut deleted_count = 0usize;
+    let mut skipped_non_empty = 0usize;
+    let mut deleted_list = Vec::new();
+    let mut errors = Vec::new();
+
+    for p in paths {
+        if !p.exists() || !p.is_dir() {
+            continue;
+        }
+        let key = normalize_path_key(&p.to_string_lossy());
+        // Safety guard: strictly must be a child inside source_root
+        if key == root_key || !key.starts_with(&format!("{root_key}\\")) {
+            errors.push(format!("مسار مرفوض خارج مجلد العميل: {}", p.display()));
+            continue;
+        }
+
+        // Strict live re-verification on disk right before deletion!
+        let (real_files, _, _) = inspect_folder_emptiness(&p);
+        if real_files > 0 {
+            skipped_non_empty += 1;
+            continue;
+        }
+
+        let res = if use_recycle_bin {
+            trash::delete(&p).map_err(|e| e.to_string())
+        } else {
+            fs::remove_dir_all(&p).map_err(|e| e.to_string())
+        };
+
+        match res {
+            Ok(_) => {
+                deleted_count += 1;
+                deleted_list.push(p.to_string_lossy().to_string());
+            }
+            Err(e) => {
+                errors.push(format!("{}: {e}", p.display()));
+            }
+        }
+    }
+
+    // Record newly removed folders into the Undo session if present
+    if !deleted_list.is_empty() {
+        if let Some(sid) = session_id {
+            let sess_path = undo_dir.join(format!("{sid}.json"));
+            if let Ok(raw) = fs::read_to_string(&sess_path) {
+                if let Ok(mut sess) = serde_json::from_str::<MigrationUndoSession>(&raw) {
+                    for d in deleted_list {
+                        if !sess.removed_empty_dirs.contains(&d) {
+                            sess.removed_empty_dirs.push(d);
+                        }
+                    }
+                    let _ = save_undo_session(undo_dir, &sess);
+                }
+            }
+        }
+    }
+
+    Ok(LeftoverCleanupResult {
+        deleted_count,
+        skipped_non_empty,
+        errors,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1284,6 +1539,74 @@ mod tests {
         assert_eq!(res.succeeded, 1);
         assert!(f.exists()); // Original untouched!
         assert!(Path::new(&plan.target_root).exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_leftover_empty_folder_verification_and_protection() {
+        let root = make_temp_test_root("leftover");
+        let client_dir = root.join("GammaClient");
+        let undo_dir = root.join("undo_sessions");
+
+        // Folder 1: has a moved file + leftover Windows Thumbs.db
+        let old_with_junk = client_dir.join("Old_Photos");
+        fs::create_dir_all(&old_with_junk).unwrap();
+        fs::write(old_with_junk.join("shot_2026_03.jpg"), b"jpg").unwrap();
+        fs::write(old_with_junk.join("Thumbs.db"), b"windows_thumb_cache").unwrap();
+
+        // Folder 2: has a file that we will SKIP, so it MUST be protected from deletion!
+        let old_with_skipped = client_dir.join("Keep_Me");
+        fs::create_dir_all(&old_with_skipped).unwrap();
+        fs::write(old_with_skipped.join("contract.docx"), b"doc").unwrap();
+
+        let scanned = scan_organizer_directory(&client_dir.to_string_lossy(), "SINGLE").unwrap();
+        let mut plan = build_heuristic_plan(&scanned[0], "MOVE");
+        // Mark contract.docx as SKIP
+        for it in &mut plan.items {
+            if it.filename == "contract.docx" {
+                it.action = "SKIP".to_string();
+            }
+        }
+
+        let res = execute_migration_plan_with_undo(&undo_dir, None, &plan, |_| {}).unwrap();
+        assert_eq!(res.succeeded, 1);
+        assert_eq!(res.skipped, 1);
+        // Old_Photos still exists because of Thumbs.db
+        assert!(old_with_junk.exists());
+
+        // Now run verified leftover scan
+        let leftovers = scan_leftover_empty_folders(
+            &undo_dir,
+            &client_dir.to_string_lossy(),
+            Some(&res.session_id),
+        )
+        .unwrap();
+
+        let junk_entry = leftovers.iter().find(|x| x.relative_path == "Old_Photos").unwrap();
+        assert!(junk_entry.is_verified_empty);
+        assert_eq!(junk_entry.remaining_real_files, 0);
+        assert_eq!(junk_entry.os_junk_files, vec!["Thumbs.db".to_string()]);
+
+        let keep_entry = leftovers.iter().find(|x| x.relative_path == "Keep_Me").unwrap();
+        assert!(!keep_entry.is_verified_empty);
+        assert_eq!(keep_entry.remaining_real_files, 1);
+
+        // Even if someone passes BOTH folders to delete_verified_empty_folders, Keep_Me MUST be skipped!
+        let del_res = delete_verified_empty_folders(
+            &undo_dir,
+            &client_dir.to_string_lossy(),
+            &[junk_entry.folder_path.clone(), keep_entry.folder_path.clone()],
+            false,
+            Some(&res.session_id),
+        )
+        .unwrap();
+
+        assert_eq!(del_res.deleted_count, 1);
+        assert_eq!(del_res.skipped_non_empty, 1);
+        assert!(!old_with_junk.exists());
+        assert!(old_with_skipped.exists());
+        assert!(old_with_skipped.join("contract.docx").exists());
 
         let _ = fs::remove_dir_all(&root);
     }

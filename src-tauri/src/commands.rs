@@ -16,10 +16,12 @@ use crate::core::client_manager::{
 };
 use crate::core::media::{open_in_windows_shell, reveal_in_explorer, ThumbnailCache};
 use crate::core::organizer::{
-    analyze_plan_with_gemini, build_heuristic_plan, execute_migration_plan_with_undo,
-    get_latest_undo_session_for_root, post_migration_action, scan_organizer_directory,
-    test_gemini_connection, undo_migration_session, MigrationExecutionResult, MigrationPlan,
-    ScannedClientFolder, UndoExecutionResult, UndoSessionSummary, AVAILABLE_GEMINI_MODELS,
+    analyze_plan_with_gemini, build_heuristic_plan, delete_verified_empty_folders,
+    execute_migration_plan_with_undo, get_latest_undo_session_for_root, post_migration_action,
+    scan_leftover_empty_folders, scan_organizer_directory, test_gemini_connection,
+    undo_migration_session, LeftoverCleanupResult, LeftoverFolderCandidate,
+    MigrationExecutionResult, MigrationPlan, ScannedClientFolder, UndoExecutionResult,
+    UndoSessionSummary, AVAILABLE_GEMINI_MODELS,
 };
 use crate::core::review_pipeline::{
     approve_batch, approve_design_file, scan_all_reviews, ApproveBatchResult, ReviewDesignItem,
@@ -495,6 +497,42 @@ pub async fn undo_organizer_migration(
     })
     .await
     .map_err(|e| format!("Undo execution error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn scan_organizer_leftovers(
+    state: State<'_, AppState>,
+    source_root: String,
+    session_id: Option<String>,
+) -> Result<Vec<LeftoverFolderCandidate>, String> {
+    let undo_dir = state.store.undo_sessions_dir().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        scan_leftover_empty_folders(&undo_dir, &source_root, session_id.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Leftover scan error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn delete_organizer_leftovers(
+    state: State<'_, AppState>,
+    source_root: String,
+    folder_paths: Vec<String>,
+    use_recycle_bin: bool,
+    session_id: Option<String>,
+) -> Result<LeftoverCleanupResult, String> {
+    let undo_dir = state.store.undo_sessions_dir().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        delete_verified_empty_folders(
+            &undo_dir,
+            &source_root,
+            &folder_paths,
+            use_recycle_bin,
+            session_id.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("Leftover delete error: {e}"))?
 }
 
 #[tauri::command]

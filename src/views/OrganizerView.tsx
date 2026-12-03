@@ -24,10 +24,14 @@ import {
   Zap,
   Copy,
   AlertTriangle,
+  CheckCircle2,
+  ShieldAlert,
+  RefreshCw,
 } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "../api";
 import type {
+  LeftoverFolderCandidate,
   MigrationExecutionResult,
   MigrationPlan,
   MigrationProgressPayload,
@@ -62,6 +66,14 @@ export const OrganizerView: React.FC<{
   const [previewItem, setPreviewItem] = useState<PlannedFileMove | null>(null);
   const [undoSession, setUndoSession] = useState<UndoSessionSummary | null>(null);
   const [undoing, setUndoing] = useState(false);
+
+  // Verified Leftover Empty Folders Cleanup State
+  const [leftovers, setLeftovers] = useState<LeftoverFolderCandidate[]>([]);
+  const [scanningLeftovers, setScanningLeftovers] = useState(false);
+  const [selectedLeftovers, setSelectedLeftovers] = useState<Set<string>>(new Set());
+  const [deletingLeftovers, setDeletingLeftovers] = useState(false);
+  const [leftoverRecycleBin, setLeftoverRecycleBin] = useState(true);
+  const [leftoverModalOpen, setLeftoverModalOpen] = useState(false);
 
   const [scanning, setScanning] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
@@ -190,6 +202,51 @@ export const OrganizerView: React.FC<{
     }
   };
 
+  const scanLeftoversForRoot = async (sourceRoot: string, sessionId?: string) => {
+    setScanningLeftovers(true);
+    try {
+      const list = await api.scanOrganizerLeftovers(sourceRoot, sessionId);
+      setLeftovers(list);
+      setSelectedLeftovers(
+        new Set(list.filter((x) => x.is_verified_empty).map((x) => x.folder_path))
+      );
+    } catch (e) {
+      onNotify(`فشل فحص المجلدات القديمة: ${e}`, "warning");
+      setLeftovers([]);
+      setSelectedLeftovers(new Set());
+    } finally {
+      setScanningLeftovers(false);
+    }
+  };
+
+  const handleDeleteSelectedLeftovers = async (sourceRoot: string, sessionId?: string) => {
+    const paths = Array.from(selectedLeftovers);
+    if (paths.length === 0) return;
+    setDeletingLeftovers(true);
+    try {
+      const res = await api.deleteOrganizerLeftovers({
+        sourceRoot,
+        folderPaths: paths,
+        useRecycleBin: leftoverRecycleBin,
+        sessionId,
+      });
+      onNotify(
+        `تم حذف ${res.deleted_count} مجلد فارغ بنجاح${
+          res.skipped_non_empty ? ` (تمت حماية ${res.skipped_non_empty} مجلد غير فارغ)` : ""
+        }${res.errors.length ? ` | أخطاء: ${res.errors.length}` : ""}`,
+        res.errors.length ? "warning" : "success"
+      );
+      await scanLeftoversForRoot(sourceRoot, sessionId);
+      if (activeClient) {
+        await rescanActiveClient(activeClient.folder_path, globalMode);
+      }
+    } catch (e) {
+      onNotify(`فشل حذف المخلفات: ${e}`, "error");
+    } finally {
+      setDeletingLeftovers(false);
+    }
+  };
+
   const handleExecute = async () => {
     if (!plan) return;
     setExecuting(true);
@@ -205,7 +262,10 @@ export const OrganizerView: React.FC<{
       );
       await refreshUndoSession(plan.source_root);
       if (res.is_in_place) {
-        await rescanActiveClient(plan.source_root, globalMode);
+        await Promise.all([
+          rescanActiveClient(plan.source_root, globalMode),
+          scanLeftoversForRoot(res.source_root, res.session_id),
+        ]);
       }
     } catch (e) {
       onNotify(`فشل التنفيذ: ${e}`, "error");
@@ -682,19 +742,38 @@ export const OrganizerView: React.FC<{
                       </span>
                     )}
 
-                    {undoSession && (
-                      <button
-                        onClick={() => handleUndoMigration(undoSession.session_id)}
-                        disabled={undoing}
-                        className="btn-secondary !py-1 !px-3 text-xs !border-amber-500/50 text-amber-300"
-                        title="استعادة جميع الملفات إلى مواقعها قبل آخر عملية تنظيم فوري"
-                      >
-                        <RotateCcw className={`w-3.5 h-3.5 ${undoing ? "animate-spin" : ""}`} />
-                        {undoing
-                          ? "جاري التراجع..."
-                          : `تراجع فوري عن آخر تنظيم (${undoSession.moved_count} ملف)`}
-                      </button>
-                    )}
+                    <div className="flex flex-wrap items-center gap-2">
+                      {globalMode === "MOVE" && (
+                        <button
+                          onClick={async () => {
+                            setLeftoverModalOpen(true);
+                            await scanLeftoversForRoot(
+                              plan.source_root,
+                              undoSession?.session_id
+                            );
+                          }}
+                          className="btn-secondary !py-1 !px-3 text-xs"
+                          title="فحص المجلدات القديمة والتأكد من خلوّها من الملفات قبل حذفها"
+                        >
+                          <Trash2 className="w-3.5 h-3.5 text-rose-400" />
+                          فحص وحذف المجلدات الفارغة
+                        </button>
+                      )}
+
+                      {undoSession && (
+                        <button
+                          onClick={() => handleUndoMigration(undoSession.session_id)}
+                          disabled={undoing}
+                          className="btn-secondary !py-1 !px-3 text-xs !border-amber-500/50 text-amber-300"
+                          title="استعادة جميع الملفات إلى مواقعها قبل آخر عملية تنظيم فوري"
+                        >
+                          <RotateCcw className={`w-3.5 h-3.5 ${undoing ? "animate-spin" : ""}`} />
+                          {undoing
+                            ? "جاري التراجع..."
+                            : `تراجع فوري عن آخر تنظيم (${undoSession.moved_count} ملف)`}
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   {plan.ai_summary && (
@@ -1070,7 +1149,7 @@ export const OrganizerView: React.FC<{
         </div>
       </Modal>
 
-      {/* Post-Migration Modal (Mode-Aware: In-Place Undo vs Separate Copy Options) */}
+      {/* Post-Migration Modal (Mode-Aware: In-Place Verified Leftover Cleanup + Undo vs Separate Copy) */}
       <Modal
         open={!!postResult}
         title={postResult?.is_in_place ? "اكتمل التنظيم المباشر بنجاح ⚡" : "اكتمل النسخ والتنظيم بنجاح 🎉"}
@@ -1080,6 +1159,7 @@ export const OrganizerView: React.FC<{
             : ""
         }
         onClose={() => setPostResult(null)}
+        widthClass={postResult?.is_in_place ? "max-w-2xl" : "max-w-lg"}
       >
         <div className="space-y-4">
           {postResult && (
@@ -1114,6 +1194,133 @@ export const OrganizerView: React.FC<{
                   <li key={i}>{err}</li>
                 ))}
               </ul>
+            </div>
+          )}
+
+          {/* Verified Leftover Empty Legacy Folders Scanner (In-Place MOVE only) */}
+          {postResult?.is_in_place && (
+            <div className="rounded-xl border border-[var(--border-subtle)] elevated p-3.5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h4 className="font-bold text-xs flex items-center gap-1.5">
+                    <Trash2 className="w-4 h-4 text-rose-400" />
+                    فحص وحذف المجلدات القديمة ومخلفات النقل
+                  </h4>
+                  <p className="text-[11px] text-[var(--text-muted)] mt-0.5">
+                    يتم فحص كل مجلد قديم والتأكد من خلوّه التام من أي ملفات قبل السماح بحذفه
+                  </p>
+                </div>
+                <button
+                  onClick={() => scanLeftoversForRoot(postResult.source_root, postResult.session_id)}
+                  disabled={scanningLeftovers}
+                  className="btn-secondary !py-1 !px-2 text-[11px]"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${scanningLeftovers ? "animate-spin" : ""}`} />
+                  إعادة فحص
+                </button>
+              </div>
+
+              {scanningLeftovers ? (
+                <div className="py-4 text-center text-xs text-[var(--text-muted)]">
+                  جاري فحص المجلدات القديمة للتأكد من خلوّها...
+                </div>
+              ) : leftovers.length === 0 ? (
+                <div className="p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-300 flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>تم التحقق: مجلد العميل نظيف تماماً ولا توجد مجلدات قديمة فارغة أو مخلفات متبقية.</span>
+                </div>
+              ) : (
+                <>
+                  <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
+                    {leftovers.map((lf) => {
+                      const checked = selectedLeftovers.has(lf.folder_path);
+                      return (
+                        <div
+                          key={lf.folder_path}
+                          className={`rounded-lg px-3 py-2 border text-xs flex items-center justify-between gap-2 ${
+                            lf.is_verified_empty
+                              ? "bg-[var(--bg-card)] border-[var(--border-subtle)]"
+                              : "bg-amber-500/5 border-amber-500/30 opacity-85"
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                            <input
+                              type="checkbox"
+                              disabled={!lf.is_verified_empty}
+                              checked={lf.is_verified_empty && checked}
+                              onChange={(e) => {
+                                setSelectedLeftovers((prev) => {
+                                  const next = new Set(prev);
+                                  if (e.target.checked) next.add(lf.folder_path);
+                                  else next.delete(lf.folder_path);
+                                  return next;
+                                });
+                              }}
+                              className="accent-rose-500 w-3.5 h-3.5 shrink-0"
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="font-semibold truncate" dir="ltr" title={lf.folder_path}>
+                                📁 {lf.relative_path}
+                              </div>
+                              <div className="text-[10px] mt-0.5 flex flex-wrap items-center gap-1.5">
+                                {lf.is_verified_empty ? (
+                                  <span className="text-emerald-400 font-semibold flex items-center gap-1">
+                                    <CheckCircle2 className="w-3 h-3" />
+                                    مؤكد خالٍ من الملفات
+                                    {lf.os_junk_files.length > 0 &&
+                                      ` (مخلفات نظام فقط: ${lf.os_junk_files.slice(0, 2).join(", ")})`}
+                                  </span>
+                                ) : (
+                                  <span className="text-amber-400 font-semibold flex items-center gap-1">
+                                    <ShieldAlert className="w-3 h-3" />
+                                    محمي — يحتوي على {lf.remaining_real_files} ملف متبقي
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                          <button
+                            onClick={() =>
+                              api.openPath(lf.folder_path).catch((e) => onNotify(String(e), "error"))
+                            }
+                            className="btn-secondary !p-1.5 shrink-0"
+                            title="فتح المجلد لمعاينته قبل الحذف"
+                          >
+                            <FolderOpen className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--border-subtle)]">
+                    <label className="flex items-center gap-2 text-xs cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={leftoverRecycleBin}
+                        onChange={(e) => setLeftoverRecycleBin(e.target.checked)}
+                        className="accent-indigo-500"
+                      />
+                      <span>نقل إلى سلة المحذوفات (آمن)</span>
+                    </label>
+                    <button
+                      disabled={deletingLeftovers || selectedLeftovers.size === 0}
+                      onClick={() =>
+                        handleDeleteSelectedLeftovers(
+                          postResult.source_root,
+                          postResult.session_id
+                        )
+                      }
+                      className="btn-danger !py-1.5 !px-3.5 text-xs"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      {deletingLeftovers
+                        ? "جاري الحذف..."
+                        : `حذف المجلدات الفارغة المؤكدة (${selectedLeftovers.size})`}
+                    </button>
+                  </div>
+                </>
+              )}
             </div>
           )}
 
@@ -1162,6 +1369,123 @@ export const OrganizerView: React.FC<{
                   <Trash2 className="w-4 h-4" />
                   نقل المجلد الأصلي إلى سلة المحذوفات
                 </button>
+              </div>
+            </>
+          )}
+        </div>
+      </Modal>
+
+      {/* Standalone Leftover Empty Folders Modal (accessible anytime from Organizer toolbar) */}
+      <Modal
+        open={leftoverModalOpen && !!plan}
+        title="فحص وحذف المجلدات القديمة الفارغة"
+        subtitle={plan?.source_root}
+        onClose={() => setLeftoverModalOpen(false)}
+        widthClass="max-w-2xl"
+      >
+        <div className="space-y-4">
+          {scanningLeftovers ? (
+            <div className="py-8 text-center text-xs text-[var(--text-muted)]">
+              جاري فحص المجلدات القديمة والتأكد من خلوّها من أي ملفات متبقية...
+            </div>
+          ) : leftovers.length === 0 ? (
+            <div className="p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-300 flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>لا توجد أي مجلدات قديمة فارغة أو مخلفات نظام متبقية في هذا المجلد.</span>
+            </div>
+          ) : (
+            <>
+              <div className="space-y-1.5 max-h-64 overflow-y-auto pr-1">
+                {leftovers.map((lf) => {
+                  const checked = selectedLeftovers.has(lf.folder_path);
+                  return (
+                    <div
+                      key={lf.folder_path}
+                      className={`rounded-lg px-3 py-2 border text-xs flex items-center justify-between gap-2 ${
+                        lf.is_verified_empty
+                          ? "elevated border-[var(--border-subtle)]"
+                          : "bg-amber-500/5 border-amber-500/30 opacity-85"
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                        <input
+                          type="checkbox"
+                          disabled={!lf.is_verified_empty}
+                          checked={lf.is_verified_empty && checked}
+                          onChange={(e) => {
+                            setSelectedLeftovers((prev) => {
+                              const next = new Set(prev);
+                              if (e.target.checked) next.add(lf.folder_path);
+                              else next.delete(lf.folder_path);
+                              return next;
+                            });
+                          }}
+                          className="accent-rose-500 w-3.5 h-3.5 shrink-0"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="font-semibold truncate" dir="ltr">
+                            📁 {lf.relative_path}
+                          </div>
+                          <div className="text-[10px] mt-0.5">
+                            {lf.is_verified_empty ? (
+                              <span className="text-emerald-400 font-semibold">
+                                ✓ مؤكد خالٍ من الملفات
+                                {lf.os_junk_files.length > 0 &&
+                                  ` (مخلفات نظام فقط: ${lf.os_junk_files.slice(0, 2).join(", ")})`}
+                              </span>
+                            ) : (
+                              <span className="text-amber-400 font-semibold">
+                                محمي — يحتوي على {lf.remaining_real_files} ملف متبقي
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                      <button
+                        onClick={() =>
+                          api.openPath(lf.folder_path).catch((e) => onNotify(String(e), "error"))
+                        }
+                        className="btn-secondary !p-1.5 shrink-0"
+                        title="فتح للمعاينة"
+                      >
+                        <FolderOpen className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-[var(--border-subtle)]">
+                <label className="flex items-center gap-2 text-xs cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={leftoverRecycleBin}
+                    onChange={(e) => setLeftoverRecycleBin(e.target.checked)}
+                    className="accent-indigo-500"
+                  />
+                  <span>نقل إلى سلة المحذوفات (آمن)</span>
+                </label>
+                <div className="flex gap-2">
+                  <button
+                    onClick={() => setLeftoverModalOpen(false)}
+                    className="btn-secondary text-xs"
+                  >
+                    إغلاق
+                  </button>
+                  <button
+                    disabled={deletingLeftovers || selectedLeftovers.size === 0 || !plan}
+                    onClick={() =>
+                      plan &&
+                      handleDeleteSelectedLeftovers(plan.source_root, undoSession?.session_id)
+                    }
+                    className="btn-danger text-xs"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    {deletingLeftovers
+                      ? "جاري الحذف..."
+                      : `حذف المجلدات الفارغة المؤكدة (${selectedLeftovers.size})`}
+                  </button>
+                </div>
               </div>
             </>
           )}

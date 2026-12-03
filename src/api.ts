@@ -8,6 +8,8 @@ import type {
   DashboardSummary,
   DataStats,
   FavoriteRecord,
+  LeftoverCleanupResult,
+  LeftoverFolderCandidate,
   MigrationExecutionResult,
   MigrationPlan,
   PublicSettings,
@@ -132,6 +134,14 @@ export const api = {
     invoke<UndoSessionSummary | null>("get_latest_undo_session", { sourceRoot }),
   undoOrganizerMigration: (sessionId: string) =>
     invoke<UndoExecutionResult>("undo_organizer_migration", { sessionId }),
+  scanOrganizerLeftovers: (sourceRoot: string, sessionId?: string) =>
+    invoke<LeftoverFolderCandidate[]>("scan_organizer_leftovers", { sourceRoot, sessionId }),
+  deleteOrganizerLeftovers: (args: {
+    sourceRoot: string;
+    folderPaths: string[];
+    useRecycleBin: boolean;
+    sessionId?: string;
+  }) => invoke<LeftoverCleanupResult>("delete_organizer_leftovers", args),
   runPostMigrationAction: (sourceRoot: string, action: "KEEP" | "ARCHIVE" | "RECYCLE") =>
     invoke<string>("run_post_migration_action", { sourceRoot, action }),
   testGeminiApi: (apiKeyOverride?: string, modelOverride?: string) =>

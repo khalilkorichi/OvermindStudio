@@ -295,6 +295,21 @@ export interface UndoExecutionResult {
   errors: string[];
 }
 
+export interface LeftoverFolderCandidate {
+  folder_path: string;
+  relative_path: string;
+  is_verified_empty: boolean;
+  remaining_real_files: number;
+  os_junk_files: string[];
+  nested_dirs_count: number;
+}
+
+export interface LeftoverCleanupResult {
+  deleted_count: number;
+  skipped_non_empty: number;
+  errors: string[];
+}
+
 export interface ApproveBatchResult {
   approved_count: number;
   failed_count: number;
